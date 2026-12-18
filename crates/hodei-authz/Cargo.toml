@@ -1,6 +1,6 @@
 [package]
 name = "hodei-authz"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 authors = ["Ruben Dario Cabrera Garcia <rubentxu74@gmail.com>"]
 description = "Core authorization traits and types for Hodei framework with Cedar Policy"
@@ -21,6 +21,7 @@ async-trait = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tokio = { workspace = true, optional = true, features = ["time"] }
 
 [features]
 default = ["local"]
@@ -32,7 +33,7 @@ local = ["dep:cedar-policy"]
 # capability, and startup validation rejects a binary compiled without
 # it. The gRPC client adapter itself lives with the service SDKs; this
 # feature gates the capability, not a transport.
-hvp = []
+hvp = ["dep:tokio"]
 
 [dev-dependencies]
 tokio = { workspace = true }

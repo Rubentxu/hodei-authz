@@ -22,10 +22,13 @@ pub mod api;
 pub mod cedar;
 pub mod config;
 pub mod decision;
+pub mod effective;
 #[cfg(feature = "local")]
 pub mod hrn_mapper;
 pub mod model;
 pub mod ports;
+#[cfg(feature = "hvp")]
+pub mod remote;
 pub mod traits;
 pub mod vocabulary;
 
@@ -48,6 +51,10 @@ pub use decision::{
     AuthorizationOutcome, DenyReason, IndeterminateReason, MandatoryGuarantee,
     apply_mandatory_guarantees,
 };
+pub use effective::{
+    EffectiveRevision, EffectiveRevisionError, GuaranteeContext, GuaranteedAuthorizer, Permit,
+    PermitError, mandatory_failures,
+};
 #[cfg(feature = "local")]
 pub use hrn_mapper::HrnCedarMapper;
 pub use model::{
@@ -60,6 +67,8 @@ pub use ports::verify_principal;
 pub use ports::{AuthenticationError, AuthorizationPort, Authorizer, PrincipalAuthenticator};
 #[cfg(feature = "local")]
 pub use ports::{LocalAuthorizationPort, verify_principal};
+#[cfg(feature = "hvp")]
+pub use remote::{AuthorizationTransport, RawDecision, RemoteAuthorizationPort, TransportError};
 pub use traits::{CacheError, CacheInvalidation, PolicyStore, PolicyStoreError};
 pub use vocabulary::{
     AuthorityId, CallerId, ContextDatum, DataAuthority, ExternalIdentity, FreshnessPolicy,
