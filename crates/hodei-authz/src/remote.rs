@@ -103,8 +103,9 @@ pub struct RemoteAuthorizationPort<T> {
 
 impl<T: AuthorizationTransport> RemoteAuthorizationPort<T> {
     /// Build the adapter. `deadline` must be positive: a zero deadline is
-    /// a deployment error, not a fast failure, and is clamped by the
-    /// caller-visible contract instead of silently disabling the bound.
+    /// a deployment error, not a fast failure. It is not clamped; the
+    /// timeout expires immediately, so every decision fails closed as
+    /// `Indeterminate` instead of silently disabling the bound.
     pub fn new(transport: T, deadline: Duration) -> Self {
         Self {
             transport: Arc::new(transport),
