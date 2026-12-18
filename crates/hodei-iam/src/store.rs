@@ -17,8 +17,8 @@ use hodei_authz::{
 };
 
 use crate::model::{
-    AdminError, AssignmentTarget, AssignmentView, AuditEvent, AuditOutcome, IdempotencyKey,
-    IdentityStatus, IdentityView, RoleTrust, StoredMutation,
+    AdminError, AssignmentTarget, AssignmentView, AuditEvent, AuditOutcome, DelegationId,
+    IdempotencyKey, IdentityStatus, IdentityView, RoleTrust, StoredMutation,
 };
 
 /// One stored identity record (IAM-owned state behind the port).
@@ -98,6 +98,43 @@ impl RoleSessionRecord {
     }
 }
 
+/// One stored OBO delegation grant (PROP-I-10, CTR-15). Unlike a
+/// role session there is no effective role here: the subject keeps
+/// their own identity and groups, the actor is conserved beside
+/// them, and the grant is exactly `boundary` for exactly
+/// `audience`, fixed at issuance and never widened afterwards —
+/// there is deliberately no widen/edit operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DelegationRecord {
+    pub id: DelegationId,
+    pub account: AccountId,
+    /// The service/workload that may act (the delegate).
+    pub actor: PrincipalId,
+    /// The user the actor acts for; never rewritten to the actor.
+    pub subject: PrincipalId,
+    /// Who granted the delegation: the subject's own authenticated
+    /// session context (`delegate_obo` requires subject == grantor,
+    /// so an administrator cannot grant on a user's behalf here).
+    pub grantor: PrincipalId,
+    /// Exact audience the grant is valid for (one service identity).
+    pub audience: String,
+    /// Granted actions × resource prefixes; immutable after issuance.
+    pub boundary: AuthorityBoundary,
+    /// Subject authentication evidence at issuance: the verified
+    /// external identity and login session it was granted under.
+    /// Evidence belongs to the subject, never to the actor (AC#3).
+    pub subject_external_identity: ExternalIdentity,
+    pub login_session_id: LoginSessionId,
+    /// Subject groups/attributes snapshot at issuance (provenance;
+    /// validation re-resolves current facts authoritatively).
+    pub groups_snapshot: BTreeSet<GroupId>,
+    pub attributes_snapshot: Attributes,
+    pub issued_at_secs: i64,
+    /// Grant is dead at and after this instant (unix seconds).
+    pub expires_at_secs: i64,
+    pub revoked: bool,
+}
+
 /// The IAM aggregate state a mutation closure operates on. Only the
 /// store implementation may hand this out, and only under its lock.
 #[derive(Debug, Default)]
@@ -122,7 +159,11 @@ pub struct IamData {
     /// deactivated origin, and issued sessions from it deny at their
     /// next due validation.
     pub deactivated_origins: BTreeSet<String>,
-    pub next_role_session_seq: u64,
+    /// Issued OBO delegation grants by id (PROP-I-10). Revocation
+    /// flips `revoked` inside the record; withdrawal of the subject
+    /// link/identity is honoured at validation (authoritative
+    /// re-check on every presentation), not by rewriting history.
+    pub delegations: BTreeMap<DelegationId, DelegationRecord>,
 }
 
 /// One mutation application request: idempotency key, payload
@@ -202,6 +243,12 @@ pub trait IamStore: Send + Sync {
         groups_snapshot: BTreeSet<GroupId>,
         attributes_snapshot: Attributes,
     ) -> bool;
+
+    fn delegation(&self, id: &DelegationId) -> Option<DelegationRecord>;
+
+    /// Every delegation acting for `subject`, in issuance order
+    /// (id order; ids are opaque, so this is audit/count use only).
+    fn delegations_for(&self, subject: &PrincipalId) -> Vec<DelegationRecord>;
 }
 
 #[derive(Default)]
@@ -430,5 +477,19 @@ impl IamStore for InMemoryIamStore {
             }
             None => false,
         }
+    }
+
+    fn delegation(&self, id: &DelegationId) -> Option<DelegationRecord> {
+        self.lock().data.delegations.get(id).cloned()
+    }
+
+    fn delegations_for(&self, subject: &PrincipalId) -> Vec<DelegationRecord> {
+        self.lock()
+            .data
+            .delegations
+            .values()
+            .filter(|record| record.subject == *subject)
+            .cloned()
+            .collect()
     }
 }

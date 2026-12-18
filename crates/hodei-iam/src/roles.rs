@@ -89,7 +89,7 @@ impl ValidatedRoleSession {
     }
 }
 
-fn valid_origin(origin: &str) -> bool {
+pub(crate) fn valid_origin(origin: &str) -> bool {
     !origin.is_empty()
         && origin.len() <= 512
         && origin.is_ascii()
@@ -100,7 +100,7 @@ fn valid_origin(origin: &str) -> bool {
 /// gate resources: alphanumerics, `.` and `-` pass through,
 /// every other byte becomes `_xHH` (the Cedar mapper's scheme), so
 /// distinct origins never share a gate resource.
-fn encode_origin_for_resource(origin: &str) -> String {
+pub(crate) fn encode_origin_for_resource(origin: &str) -> String {
     let mut encoded = String::with_capacity(origin.len());
     for byte in origin.bytes() {
         if byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-' {
@@ -589,10 +589,15 @@ impl IamAdminService {
                     ));
                 }
                 let attributes_snapshot = identity.attributes.clone();
-                let seq = data.next_role_session_seq;
-                data.next_role_session_seq += 1;
-                let session_id = RoleSessionId::new(format!("rs-{seq}"))
-                    .map_err(|error| AdminError::InvalidInput(error.to_string()))?;
+                // Opaque id (HSP-575 reserve discharge): sessions
+                // were `rs-{seq}` while `RoleSessionAuthenticator`
+                // accepts the bare id as bearer, so the next id was
+                // predictable. Ids are now random before any further
+                // credential-edge wiring; possession still equals
+                // authority for the (short) session lifetime.
+                let session_id =
+                    RoleSessionId::new(format!("rs-{}", uuid::Uuid::new_v4().simple()))
+                        .map_err(|error| AdminError::InvalidInput(error.to_string()))?;
                 let record = RoleSessionRecord {
                     vocabulary: RoleSession::new(
                         session_id.clone(),
