@@ -11,11 +11,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
 
-use hodei_authz::{AccountId, Attributes, GroupId, PrincipalId};
+use hodei_authz::{
+    AccountId, Attributes, AuthorityBoundary, ExternalIdentity, GroupId, LoginSessionId,
+    PrincipalId, RevocationState, RoleId, RoleSession, RoleSessionId,
+};
 
 use crate::model::{
     AdminError, AssignmentTarget, AssignmentView, AuditEvent, AuditOutcome, IdempotencyKey,
-    IdentityStatus, IdentityView, StoredMutation,
+    IdentityStatus, IdentityView, RoleTrust, StoredMutation,
 };
 
 /// One stored identity record (IAM-owned state behind the port).
@@ -35,6 +38,66 @@ pub struct AssignmentRecord {
     pub policy_id: String,
 }
 
+/// One stored role definition (IAM-owned trust, ceiling and bounds).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleDefinitionRecord {
+    pub account: AccountId,
+    pub role: RoleId,
+    pub trust: RoleTrust,
+    pub ceiling: AuthorityBoundary,
+    pub max_duration_secs: i64,
+    pub active: bool,
+}
+
+/// One stored temporary role grant. The vocabulary
+/// [`RoleSession`] is composed inside (id, subject, effective role,
+/// issuance, revocation state); the record adds the evidence the
+/// assumption conserved (actor, origin, login evidence, effective
+/// boundary), the expiry instant, and the groups/attributes snapshot
+/// the freshness commitment was last checked against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleSessionRecord {
+    pub vocabulary: RoleSession,
+    pub account: AccountId,
+    /// Who performed the assumption (the original caller), preserved
+    /// even when it differs from the subject the session acts as.
+    pub actor: PrincipalId,
+    /// Verified origin of the assumption (login issuer or workload
+    /// caller), never a client-asserted string.
+    pub origin: String,
+    pub external_identity: Option<ExternalIdentity>,
+    pub login_session_id: Option<LoginSessionId>,
+    /// Effective boundary: role ceiling ∩ requested boundary, fixed
+    /// at issuance. It never widens afterwards.
+    pub boundary: AuthorityBoundary,
+    /// Session is dead at and after this instant (unix seconds).
+    pub expires_at_secs: i64,
+    pub groups_snapshot: BTreeSet<GroupId>,
+    pub attributes_snapshot: Attributes,
+    /// Last instant the revocation re-check ran against current IAM
+    /// facts. Bounded freshness profiles may rely on the snapshot
+    /// until their declared bound past this instant.
+    pub last_revocation_check_at_secs: i64,
+}
+
+impl RoleSessionRecord {
+    pub fn id(&self) -> &RoleSessionId {
+        self.vocabulary.id()
+    }
+
+    pub fn subject(&self) -> &PrincipalId {
+        self.vocabulary.subject()
+    }
+
+    pub fn effective_role(&self) -> &RoleId {
+        self.vocabulary.effective_role()
+    }
+
+    pub fn is_revoked(&self) -> bool {
+        self.vocabulary.state() == RevocationState::Revoked
+    }
+}
+
 /// The IAM aggregate state a mutation closure operates on. Only the
 /// store implementation may hand this out, and only under its lock.
 #[derive(Debug, Default)]
@@ -48,6 +111,18 @@ pub struct IamData {
     pub memberships: BTreeSet<(AccountId, GroupId, PrincipalId)>,
     pub assignments: BTreeSet<AssignmentRecord>,
     pub bootstrapped: bool,
+    /// `(account, role)` definitions: trust, authority ceiling, bounds.
+    pub roles: BTreeMap<(AccountId, RoleId), RoleDefinitionRecord>,
+    /// Issued role sessions by id. Revocation flips the vocabulary
+    /// state inside the record; trust/origin/assignment withdrawal is
+    /// honoured at validation under the freshness commitment, not by
+    /// rewriting history here.
+    pub role_sessions: BTreeMap<RoleSessionId, RoleSessionRecord>,
+    /// Administrative origin kill-switch: no new assumption from a
+    /// deactivated origin, and issued sessions from it deny at their
+    /// next due validation.
+    pub deactivated_origins: BTreeSet<String>,
+    pub next_role_session_seq: u64,
 }
 
 /// One mutation application request: idempotency key, payload
@@ -107,6 +182,26 @@ pub trait IamStore: Send + Sync {
 
     /// Append a refused-attempt audit event without changing state.
     fn record_refused(&self, event: &str, actor: PrincipalId, account: AccountId);
+
+    fn role_definition(&self, account: &AccountId, role: &RoleId) -> Option<RoleDefinitionRecord>;
+
+    fn role_session(&self, session_id: &RoleSessionId) -> Option<RoleSessionRecord>;
+
+    /// Every session acting as `subject` (admin inspection/counts).
+    fn role_sessions_for(&self, subject: &PrincipalId) -> Vec<RoleSessionRecord>;
+
+    fn is_origin_deactivated(&self, origin: &str) -> bool;
+
+    /// Stamp a passed revocation re-check: refreshes the check
+    /// instant and the groups/attributes snapshot. Not an IAM
+    /// mutation: no revision bump, no audit event.
+    fn record_role_session_recheck(
+        &self,
+        session_id: &RoleSessionId,
+        checked_at_secs: i64,
+        groups_snapshot: BTreeSet<GroupId>,
+        attributes_snapshot: Attributes,
+    ) -> bool;
 }
 
 #[derive(Default)]
@@ -290,5 +385,50 @@ impl IamStore for InMemoryIamStore {
             Some(account),
             AuditOutcome::Refused,
         );
+    }
+
+    fn role_definition(&self, account: &AccountId, role: &RoleId) -> Option<RoleDefinitionRecord> {
+        self.lock()
+            .data
+            .roles
+            .get(&(account.clone(), role.clone()))
+            .cloned()
+    }
+
+    fn role_session(&self, session_id: &RoleSessionId) -> Option<RoleSessionRecord> {
+        self.lock().data.role_sessions.get(session_id).cloned()
+    }
+
+    fn role_sessions_for(&self, subject: &PrincipalId) -> Vec<RoleSessionRecord> {
+        self.lock()
+            .data
+            .role_sessions
+            .values()
+            .filter(|record| record.subject() == subject)
+            .cloned()
+            .collect()
+    }
+
+    fn is_origin_deactivated(&self, origin: &str) -> bool {
+        self.lock().data.deactivated_origins.contains(origin)
+    }
+
+    fn record_role_session_recheck(
+        &self,
+        session_id: &RoleSessionId,
+        checked_at_secs: i64,
+        groups_snapshot: BTreeSet<GroupId>,
+        attributes_snapshot: Attributes,
+    ) -> bool {
+        let mut state = self.lock();
+        match state.data.role_sessions.get_mut(session_id) {
+            Some(record) => {
+                record.last_revocation_check_at_secs = checked_at_secs;
+                record.groups_snapshot = groups_snapshot;
+                record.attributes_snapshot = attributes_snapshot;
+                true
+            }
+            None => false,
+        }
     }
 }
