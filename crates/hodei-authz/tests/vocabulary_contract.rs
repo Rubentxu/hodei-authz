@@ -444,6 +444,81 @@ fn configuration_version_and_precedence_are_explicit() {
 }
 
 #[test]
+fn deserialization_rejects_an_unknown_schema_version() {
+    let json = serde_json::json!({
+        "schema_version": 999,
+        "execution": "Embedded",
+        "data_authority": "LocalStore",
+        "deployment": "Direct",
+        "freshness": { "profile": "AuthoritativeLocal", "max_age_secs": 0 }
+    });
+    assert!(serde_json::from_value::<SecurityConfig>(json).is_err());
+}
+
+#[test]
+fn deserialization_rejects_a_freshness_bound_the_profile_forbids() {
+    // AuthoritativeLocal with a positive bound: bounded() rejects this
+    // shape, so deserialization must reject it too.
+    let json = serde_json::json!({
+        "schema_version": CONFIG_SCHEMA_VERSION,
+        "execution": "Embedded",
+        "data_authority": "LocalStore",
+        "deployment": "Direct",
+        "freshness": { "profile": "AuthoritativeLocal", "max_age_secs": 9999 }
+    });
+    assert!(serde_json::from_value::<SecurityConfig>(json).is_err());
+    assert!(
+        serde_json::from_value::<FreshnessPolicy>(serde_json::json!({
+            "profile": "AuthoritativeLocal", "max_age_secs": 9999
+        }))
+        .is_err()
+    );
+}
+
+#[test]
+fn deserialization_rejects_unbounded_and_contradictory_shapes() {
+    // Central profiles require a positive bound.
+    assert!(
+        serde_json::from_value::<FreshnessPolicy>(serde_json::json!({
+            "profile": "CentralService", "max_age_secs": 0
+        }))
+        .is_err()
+    );
+    // Embedded execution with a central authority contradicts validate().
+    let json = serde_json::json!({
+        "schema_version": CONFIG_SCHEMA_VERSION,
+        "execution": "Embedded",
+        "data_authority": "CentralService",
+        "deployment": "Direct",
+        "freshness": { "profile": "CentralService", "max_age_secs": 30 }
+    });
+    assert!(serde_json::from_value::<SecurityConfig>(json).is_err());
+}
+
+#[test]
+fn valid_configurations_still_round_trip_through_json() {
+    for freshness in [
+        FreshnessPolicy::authoritative(),
+        FreshnessPolicy::bounded(FreshnessProfile::CentralService, 30).unwrap(),
+        FreshnessPolicy::bounded(FreshnessProfile::DisconnectedProjection, 300).unwrap(),
+    ] {
+        let json = serde_json::to_value(&freshness).unwrap();
+        let back: FreshnessPolicy = serde_json::from_value(json).unwrap();
+        assert_eq!(back, freshness);
+    }
+    let config = SecurityConfig::new(
+        ExecutionProfile::RemoteService,
+        DataAuthorityPlacement::CentralService,
+        DeploymentManager::HelmOrGitOps,
+        FreshnessPolicy::bounded(FreshnessProfile::CentralService, 30).unwrap(),
+    )
+    .unwrap();
+    let json = serde_json::to_string(&config).unwrap();
+    let back: SecurityConfig = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, config);
+}
+
+#[test]
 fn attributes_stay_typed_through_claims() {
     let mut attributes = BTreeMap::new();
     attributes.insert(

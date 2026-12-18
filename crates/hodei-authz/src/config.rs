@@ -22,7 +22,7 @@
 //! is rejected instead of being interpreted loosely, and a new version
 //! ships with a declared migration rather than a flag flip.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use thiserror::Error;
 
 use crate::vocabulary::FreshnessPolicy;
@@ -106,10 +106,82 @@ pub enum ConfigError {
     },
 }
 
+/// A runtime capability a configuration profile needs from the binary
+/// that hosts it. The mapping is fixed by the contract, not chosen by
+/// the consumer: embedded and projection profiles evaluate locally,
+/// the remote profile decides in the service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum RequiredCapability {
+    /// In-process policy evaluation (the `local` feature).
+    LocalEvaluator,
+    /// A remote decision client port (the `hvp` feature).
+    RemoteClient,
+}
+
+/// Why a binary was started with a configuration its compiled
+/// capabilities cannot serve.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum CapabilityError {
+    #[error(
+        "this binary was compiled without the local evaluator; \
+         compile with feature `local` or change the execution profile"
+    )]
+    MissingLocalEvaluator,
+    #[error(
+        "this binary was compiled without the remote decision client; \
+         compile with feature `hvp` or change the execution profile"
+    )]
+    MissingRemoteClient,
+}
+
+/// Why startup validation failed: the configuration itself, or the
+/// mismatch between the configuration and this binary's capabilities.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum StartupValidationError {
+    #[error(transparent)]
+    InvalidConfiguration(#[from] ConfigError),
+    #[error(transparent)]
+    MissingCapability(#[from] CapabilityError),
+}
+
+/// The capability an execution profile requires from its host binary.
+#[must_use]
+pub fn required_capability(execution: ExecutionProfile) -> RequiredCapability {
+    match execution {
+        ExecutionProfile::Embedded | ExecutionProfile::LocalWithCentralProjection => {
+            RequiredCapability::LocalEvaluator
+        }
+        ExecutionProfile::RemoteService => RequiredCapability::RemoteClient,
+    }
+}
+
+/// Capabilities compiled into this binary. A deployment whose
+/// configuration requires a capability absent here must fail at
+/// startup instead of degrading silently.
+#[must_use]
+pub fn compiled_capabilities() -> Vec<RequiredCapability> {
+    let mut capabilities = Vec::new();
+    if cfg!(feature = "local") {
+        capabilities.push(RequiredCapability::LocalEvaluator);
+    }
+    if cfg!(feature = "hvp") {
+        capabilities.push(RequiredCapability::RemoteClient);
+    }
+    capabilities
+}
+
 /// The shared security configuration: the same invariants must hold in the
 /// builder, the runtime, Helm values and any future CRD, because they all
 /// represent this one contract.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Deserialization validates exactly like the constructors: an unknown
+/// schema version, a freshness policy its profile forbids, or a
+/// contradictory axis combination is rejected instead of producing a
+/// configuration that startup would later have to distrust.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SecurityConfig {
     schema_version: u32,
     execution: ExecutionProfile,
@@ -221,6 +293,37 @@ impl SecurityConfig {
         Ok(())
     }
 
+    /// Reject a configuration whose execution profile needs a capability
+    /// this binary was not compiled with. Features select what a binary
+    /// can do; the configuration selects what it must do; a mismatch is a
+    /// startup failure, never a silent fallback to another engine.
+    pub fn validate_binary_capabilities(&self) -> Result<(), CapabilityError> {
+        match required_capability(self.execution) {
+            RequiredCapability::LocalEvaluator => {
+                if cfg!(feature = "local") {
+                    Ok(())
+                } else {
+                    Err(CapabilityError::MissingLocalEvaluator)
+                }
+            }
+            RequiredCapability::RemoteClient => {
+                if cfg!(feature = "hvp") {
+                    Ok(())
+                } else {
+                    Err(CapabilityError::MissingRemoteClient)
+                }
+            }
+        }
+    }
+
+    /// Full startup gate: the configuration must be internally valid and
+    /// this binary must be compiled with the capability it requires.
+    pub fn validate_for_startup(&self) -> Result<(), StartupValidationError> {
+        self.validate()?;
+        self.validate_binary_capabilities()?;
+        Ok(())
+    }
+
     pub fn schema_version(&self) -> u32 {
         self.schema_version
     }
@@ -235,5 +338,28 @@ impl SecurityConfig {
 
     pub fn deployment(&self) -> DeploymentManager {
         self.deployment
+    }
+}
+
+impl<'de> Deserialize<'de> for SecurityConfig {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            schema_version: u32,
+            execution: ExecutionProfile,
+            data_authority: DataAuthorityPlacement,
+            deployment: DeploymentManager,
+            freshness: FreshnessPolicy,
+        }
+
+        let raw = Raw::deserialize(deserializer)?;
+        Self::from_parts(
+            raw.schema_version,
+            raw.execution,
+            raw.data_authority,
+            raw.deployment,
+            raw.freshness,
+        )
+        .map_err(de::Error::custom)
     }
 }

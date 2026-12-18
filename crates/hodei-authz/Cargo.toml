@@ -15,12 +15,24 @@ readme = "README.md"
 [dependencies]
 hodei-hrn = { workspace = true }
 hodei-derive = { workspace = true }
-cedar-policy = { workspace = true }
+cedar-policy = { workspace = true, optional = true }
 inventory = { workspace = true }
 async-trait = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[features]
+default = ["local"]
+# In-process Cedar evaluation. Consumers that only talk to a remote
+# authorization service disable defaults and enable `hvp` instead, so
+# they never link the Cedar engine.
+local = ["dep:cedar-policy"]
+# Remote decision client port: the configuration profile requires this
+# capability, and startup validation rejects a binary compiled without
+# it. The gRPC client adapter itself lives with the service SDKs; this
+# feature gates the capability, not a transport.
+hvp = []
 
 [dev-dependencies]
 tokio = { workspace = true }

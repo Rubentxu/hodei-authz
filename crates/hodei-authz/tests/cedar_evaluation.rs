@@ -1,3 +1,4 @@
+#![cfg(feature = "local")]
 //! Pure Cedar evaluation tests, no IO or remote policy service.
 
 use std::collections::BTreeMap;
