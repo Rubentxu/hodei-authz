@@ -2,9 +2,10 @@
 //! assignments, plus the mutation ledger shapes (idempotency key,
 //! stored result, audit event) every administration carries.
 
+use std::collections::BTreeSet;
 use std::fmt;
 
-use hodei_authz::{AccountId, Attributes, GroupId, PrincipalId};
+use hodei_authz::{AccountId, Attributes, AuthorityBoundary, GroupId, PrincipalId, RoleId};
 use thiserror::Error;
 
 /// Idempotency key of a retriable administration mutation. The
@@ -115,6 +116,48 @@ pub struct AuditEvent {
     pub outcome: AuditOutcome,
 }
 
+/// Who may assume a role, and from which origins (PROP-I-08 trust).
+///
+/// All three sets are fail-closed at definition time: a trust naming
+/// no principal or group, or no origin, is refused rather than read
+/// as "anyone". An origin is the verified issuer of the login
+/// identity when the assuming context carries one, otherwise the
+/// verified workload caller id — never a client-asserted string.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RoleTrust {
+    pub principals: BTreeSet<PrincipalId>,
+    pub groups: BTreeSet<GroupId>,
+    pub origins: BTreeSet<String>,
+}
+
+/// Read view of one role definition as IAM holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleDefinitionView {
+    pub account: AccountId,
+    pub role: RoleId,
+    pub trust: RoleTrust,
+    /// The role's own authority ceiling. A session boundary is the
+    /// intersection of this ceiling with the boundary requested at
+    /// assumption time; it can never exceed either side.
+    pub ceiling: AuthorityBoundary,
+    pub max_duration_secs: i64,
+    pub active: bool,
+}
+
+/// Why a role-session validation failed. Distinct here so audit and
+/// tests can tell expiry from revocation causes; at the credential
+/// edge every variant answers the same authentication failure.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum RoleSessionError {
+    #[error("unknown role session")]
+    Unknown,
+    #[error("role session expired")]
+    Expired,
+    #[error("role session revoked: {0}")]
+    Revoked(String),
+}
+
 /// Why an administration operation was refused without side effects.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
@@ -149,4 +192,20 @@ pub enum AdminError {
     InvalidState(String),
     #[error("the bootstrap administrator already exists")]
     AlreadyBootstrapped,
+    #[error("role not found: {0}")]
+    RoleNotFound(String),
+    #[error("role already exists: {0}")]
+    RoleAlreadyExists(String),
+    #[error("role {role} is not assigned to {subject}")]
+    RoleAssignmentNotFound { role: String, subject: String },
+    #[error("principal is not trusted to assume role {0}")]
+    RoleUntrustedPrincipal(String),
+    #[error("origin is not trusted to assume role {0}")]
+    RoleUntrustedOrigin(String),
+    #[error("origin has been deactivated: {0}")]
+    OriginDeactivated(String),
+    #[error("role is not active: {0}")]
+    RoleInactive(String),
+    #[error("role session not found: {0}")]
+    RoleSessionNotFound(String),
 }

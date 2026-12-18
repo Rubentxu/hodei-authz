@@ -10,6 +10,12 @@
 //! key bound to caller/account/payload, with its audit event
 //! appended under the same lock as the change.
 //!
+//! Temporary role grants (PROP-I-08) live in [`roles`]: trusted,
+//! gated assumption into bounded, revocable role sessions whose
+//! effective boundary is the intersection of the role ceiling with
+//! the requested boundary, validated under a declared freshness
+//! commitment.
+//!
 //! The shipped [`InMemoryIamStore`] is process-local: physical
 //! durability across restarts belongs to a proprietary-store adapter
 //! behind the [`IamStore`] port and is declared pending, not
@@ -18,15 +24,20 @@
 //! remote deployment.
 
 pub mod model;
+pub mod roles;
 pub mod service;
 pub mod store;
 
 pub use model::{
     AdminError, AssignmentTarget, AssignmentView, AuditEvent, AuditOutcome, IdempotencyKey,
-    IdentityStatus, IdentityView, StoredMutation,
+    IdentityStatus, IdentityView, RoleDefinitionView, RoleSessionError, RoleTrust, StoredMutation,
+};
+pub use roles::{
+    AssumedRoleSession, MAX_ROLE_SESSION_SECS, RoleSessionAuthenticator, ValidatedRoleSession,
+    role_group_id,
 };
 pub use service::{IamAdminService, IamLinkResolver, resolve_from_store};
 pub use store::{
     ApplyRequest, AssignmentRecord, IamData, IamStore, IdentityRecord, InMemoryIamStore,
-    MutationClosure,
+    MutationClosure, RoleDefinitionRecord, RoleSessionRecord,
 };

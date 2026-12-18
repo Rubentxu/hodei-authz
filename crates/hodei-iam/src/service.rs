@@ -31,8 +31,8 @@ use crate::store::{AssignmentRecord, IamData, IamStore, InMemoryIamStore};
 /// common [`AuthorizationPort`] (embedded local adapter or remote
 /// adapter behind the same port; the service cannot tell which).
 pub struct IamAdminService {
-    store: Arc<dyn IamStore>,
-    gate: Arc<dyn AuthorizationPort>,
+    pub(crate) store: Arc<dyn IamStore>,
+    pub(crate) gate: Arc<dyn AuthorizationPort>,
 }
 
 impl IamAdminService {
@@ -100,7 +100,7 @@ impl IamAdminService {
         }
     }
 
-    async fn authorize(
+    pub(crate) async fn authorize(
         &self,
         context: &VerifiedContext,
         action: &str,
@@ -125,7 +125,7 @@ impl IamAdminService {
         }
     }
 
-    fn replay(
+    pub(crate) fn replay(
         &self,
         key: &IdempotencyKey,
         fingerprint: &str,
@@ -134,7 +134,7 @@ impl IamAdminService {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn apply_store(
+    pub(crate) fn apply_store(
         &self,
         key: IdempotencyKey,
         payload_fingerprint: &str,
@@ -743,7 +743,10 @@ impl IdentityLinkResolver for IamLinkResolver {
     }
 }
 
-fn validate_subject_account(subject: &PrincipalId, account: &AccountId) -> Result<(), AdminError> {
+pub(crate) fn validate_subject_account(
+    subject: &PrincipalId,
+    account: &AccountId,
+) -> Result<(), AdminError> {
     let hrn: Hrn = subject
         .as_str()
         .parse()
@@ -759,7 +762,7 @@ fn validate_subject_account(subject: &PrincipalId, account: &AccountId) -> Resul
     Ok(())
 }
 
-fn subject_path(subject: &PrincipalId) -> &str {
+pub(crate) fn subject_path(subject: &PrincipalId) -> &str {
     subject
         .as_str()
         .rsplit(':')
@@ -770,7 +773,7 @@ fn subject_path(subject: &PrincipalId) -> &str {
         .unwrap_or(subject.as_str())
 }
 
-fn iam_resource(
+pub(crate) fn iam_resource(
     account: &AccountId,
     resource_type: &str,
     resource_id: &str,
