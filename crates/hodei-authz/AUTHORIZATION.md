@@ -103,3 +103,72 @@ La API existente (`api`, `traits`, `PolicyStore`, `CacheInvalidation`) no cambia
 - `Credentials` es `#[non_exhaustive]` para admitir API key/mTLS sin romper consumidores.
 - `DenyReason`/`IndeterminateReason`/`AuthenticationError`/`ModelError` son `#[non_exhaustive]`.
 - Los mensajes de error de proveedor no deben incluir tokens; `ProviderUnavailable` es responsabilidad del adaptador.
+
+## Vocabulario y autoridad de cada dato
+
+Cambiar de biblioteca embebida a servicio remoto no cambia el significado de estos nombres ni quién puede afirmar cada dato. La tabla es normativa y está fijada en código por `authority_for(ContextDatum) -> DataAuthority` (módulo `vocabulary`):
+
+| Dato | Fuente autorizada |
+| --- | --- |
+| Identidad externa (`ExternalIdentity`: par issuer–sujeto) y `LoginSession` | Proveedor validado por autenticación y contrato issuer/audience |
+| Sujeto, cuenta, grupos, atributos del principal, actor, rol efectivo y `RoleSession` | IAM |
+| Cuenta, atributos y **generación** del recurso | Servicio propietario del recurso |
+| Revisión de política y `PolicyBinding` | Módulo de políticas |
+| Caller (workload que llama) | Credencial del propio workload, nunca el cliente usuario |
+| Resultado de negocio | Caso de uso que ejecutó la operación |
+| Construcción del contexto verificado | Solo `verify_principal` |
+
+Conceptos registrados: **caller** (quién llama, distinto del sujeto), **actor** (en nombre de quién se actúa cuando hay delegación; el sujeto nunca se reescribe al actor), **sujeto** (`VerifiedPrincipal`), **rol efectivo** (`RoleId` realmente asumido, no cualquier rol asignado), **cuenta** (`AccountId`, derivada del HRN en recursos), **recurso/generación** (`ResourceRef` + `ResourceGeneration` registrados por el dueño), `LoginSession` (la posee autenticación; prueba quién es el sujeto y no concede permisos) y `RoleSession` (la posee IAM; confianza, límites, vigencia y revocación propias).
+
+Entrada deserializada (por ejemplo un DTO protobuf) no es una fuente: `UnverifiedPrincipalInput` representa esa entrada y solo puede degradarse a `PrincipalClaims` sin verificar —incluso con su bandera `authenticated` en verdadero—, nunca a `VerifiedPrincipal` ni a `VerifiedContext`. Los doctests `compile_fail` de `model.rs` fijan también este camino.
+
+## Tabla de decisión y garantías obligatorias
+
+`AuthorizationOutcome` tiene tres valores cerrados: `Permit`, `Deny` e `Indeterminate`. Solo `Permit` permite el acceso (`allows_access()`); `Deny` e `Indeterminate` bloquean, pero no significan lo mismo: `Deny` es «prohibido por política evaluada» e `Indeterminate` es «no comprobable» (error de evaluación, hechos ausentes, garantía obligatoria no verificada).
+
+Las garantías obligatorias (`MandatoryGuarantee`: identidad verificada, ámbito de cuenta, generación, frescura, no revocación y revisión de política publicada) forman parte del contrato versionado y no dependen del consumidor. `apply_mandatory_guarantees(outcome, failures)` fija la tabla en todos los perfiles:
+
+| Resultado del motor | Fallos de garantía | Resultado final |
+| --- | --- | --- |
+| Permit | ninguno | Permit |
+| Deny | ninguno | Deny |
+| cualquiera | alguno | Indeterminate con la causa del primer fallo |
+
+El evaluador Cedar ya aplica la mitad de esta regla: diagnósticos de error (incluidas políticas omitidas por error al combinar resultados) son `Indeterminate(EvaluationError)`, nunca `Permit`. Un valor de decisión desconocido llega como `Indeterminate(UnrecognizedDecision)`: lo desconocido nunca permite.
+
+## Frescura y revocación por perfil
+
+Una firma prueba procedencia, no actualidad. `FreshnessPolicy` declara el margen que cada perfil puede prometer y las comprobaciones reciben el tiempo del llamante (el núcleo no lee relojes):
+
+| Perfil (`FreshnessProfile`) | Garantía |
+| --- | --- |
+| `AuthoritativeLocal` | Estado local actualizado: edad máxima cero |
+| `CentralService` | Revisiones vigentes en el servicio y cachés acotadas: cota positiva declarada |
+| `DisconnectedProjection` | Solo el margen de obsolescencia declarado; no promete conocer revocaciones no recibidas |
+
+Fuera de la cota el resultado es `Indeterminate(StaleFacts)`; una sesión o concesión revocada es `Indeterminate(Revoked)` a cualquier edad (`LoginSession::check`, `RoleSession::check`). Las marcas de tiempo futuras no son frescas.
+
+## PolicyBinding de recurso
+
+`PolicyBinding` (dueño: políticas) asocia una revisión publicada de una política a un HRN **y una generación concretos**, registrando la autoridad dueña (`AuthorityId`). Su ciclo de vida:
+
+- Al retirar el recurso, el binding deja de aplicar a esa generación; recrear el mismo HRN produce una generación nueva que **no hereda** el binding (`applies_to`/`applies_to_resource`).
+- `retire()` es terminal para ese objeto: un binding retirado nunca aplica, ni siquiera a su propia generación.
+- Un `ResourceRef` sin generación registrada (construcción heredada) solo confronta por HRN; la protección ante recreación exige registrar la generación con `with_generation`, que es el camino recomendado.
+- Un binding de recurso no es una membresía IAM: nunca convierte a nadie en miembro de nada.
+
+## Contrato de configuración
+
+`SecurityConfig` (módulo `config`, `schema_version` actual 1) separa tres ejes que varían de forma independiente:
+
+| Eje | Valores | Significado |
+| --- | --- | --- |
+| Ejecución (`ExecutionProfile`) | `Embedded`, `RemoteService`, `LocalWithCentralProjection` | Dónde se ejecuta la autorización |
+| Autoridad de datos (`DataAuthorityPlacement`) | `LocalStore`, `CentralService` | Quién posee y escribe el estado |
+| Gestor de despliegue (`DeploymentManager`) | `Direct`, `HelmOrGitOps`, `Operator` | Quién reconcilia los recursos |
+
+Elegir Helm u operador no cambia los permisos ni mueve la propiedad de los datos; elegir ejecución remota no traslada la autoridad sin declararlo. `validate()` rechaza las combinaciones contradictorias (p. ej. embebido con autoridad central —eso es el perfil de proyección y exige cota de frescura declarada— o proyección sin cota, que ocultaría revocaciones). El gestor de despliegue no rescata ni crea contradicciones: cualquier gestor puede ejecutar cualquier perfil válido.
+
+**Precedencia explícita** (de menor a mayor): valores por defecto < fichero < entorno < override explícito (`CONFIG_PRECEDENCE`); una fuente posterior gana campo a campo y nunca desactiva una verificación en silencio.
+
+**Evolución explícita:** el `schema_version` desconocido (futuro) se rechaza entero al arrancar; una versión nueva exige declaración de migración, no reinterpretación parcial. Los tipos son serializables (serde) para que builder, runtime, values de Helm y un futuro CRD representen las mismas invariantes.

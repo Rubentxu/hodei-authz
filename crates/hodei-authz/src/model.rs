@@ -44,12 +44,23 @@
 //! // There is no serde path to a verified principal.
 //! let _: hodei_authz::VerifiedPrincipal = serde_json::from_str("{}").unwrap();
 //! ```
+//!
+//! ```compile_fail,E0277
+//! use hodei_authz::model::{AccountId, PrincipalId, UnverifiedPrincipalInput, VerifiedContext};
+//! let input = UnverifiedPrincipalInput::new(
+//!     PrincipalId::new("attacker").unwrap(),
+//!     AccountId::new("victim").unwrap(),
+//! ).with_authenticated_flag(true);
+//! let _ = VerifiedContext::from_principal(input.into());
+//! ```
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
 use hodei_hrn::Hrn;
+
+use crate::vocabulary::{CallerId, ExternalIdentity, ResourceGeneration, RoleId};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
@@ -178,6 +189,9 @@ pub struct PrincipalClaims {
     account: AccountId,
     groups: BTreeSet<GroupId>,
     attributes: Attributes,
+    external_identity: Option<ExternalIdentity>,
+    actor: Option<PrincipalId>,
+    effective_role: Option<RoleId>,
 }
 
 impl PrincipalClaims {
@@ -187,6 +201,9 @@ impl PrincipalClaims {
             account,
             groups: BTreeSet::new(),
             attributes: Attributes::new(),
+            external_identity: None,
+            actor: None,
+            effective_role: None,
         }
     }
 
@@ -200,6 +217,26 @@ impl PrincipalClaims {
         self
     }
 
+    /// The `(issuer, subject)` link IAM resolved for this principal, when
+    /// the authenticator verified one. Authority: IAM/authentication.
+    pub fn with_external_identity(mut self, external_identity: ExternalIdentity) -> Self {
+        self.external_identity = Some(external_identity);
+        self
+    }
+
+    /// The principal on whose behalf the subject acts, when this request
+    /// is a delegation. `None` means the subject acts for itself.
+    pub fn with_actor(mut self, actor: PrincipalId) -> Self {
+        self.actor = Some(actor);
+        self
+    }
+
+    /// The role actually assumed for this request (see `RoleId`).
+    pub fn with_effective_role(mut self, effective_role: RoleId) -> Self {
+        self.effective_role = Some(effective_role);
+        self
+    }
+
     pub fn subject(&self) -> &PrincipalId {
         &self.subject
     }
@@ -215,6 +252,87 @@ impl PrincipalClaims {
     pub fn attributes(&self) -> &Attributes {
         &self.attributes
     }
+
+    pub fn external_identity(&self) -> Option<&ExternalIdentity> {
+        self.external_identity.as_ref()
+    }
+
+    pub fn actor(&self) -> Option<&PrincipalId> {
+        self.actor.as_ref()
+    }
+
+    pub fn effective_role(&self) -> Option<&RoleId> {
+        self.effective_role.as_ref()
+    }
+}
+
+/// Decoded-but-unverified principal input, as a transport DTO (for
+/// example a protobuf message) would carry it.
+///
+/// This type is the trust boundary made explicit: everything here arrived
+/// as data, including an `authenticated` flag a sender set. There is
+/// deliberately **no** conversion from this type to [`VerifiedPrincipal`]
+/// or [`VerifiedContext`]. The only way onward is
+/// [`into_claims`](Self::into_claims) to unverified [`PrincipalClaims`],
+/// and from there only [`crate::ports::verify_principal`] with a real
+/// authenticator produces a verified principal. A sender asserting
+/// `authenticated: true` therefore creates nothing trusted by itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnverifiedPrincipalInput {
+    authenticated_flag: bool,
+    subject: PrincipalId,
+    account: AccountId,
+    groups: BTreeSet<GroupId>,
+    attributes: Attributes,
+}
+
+impl UnverifiedPrincipalInput {
+    pub fn new(subject: PrincipalId, account: AccountId) -> Self {
+        Self {
+            authenticated_flag: false,
+            subject,
+            account,
+            groups: BTreeSet::new(),
+            attributes: Attributes::new(),
+        }
+    }
+
+    /// Record the sender's flag verbatim. Kept for diagnostics; it never
+    /// influences verification.
+    #[must_use]
+    pub fn with_authenticated_flag(mut self, authenticated: bool) -> Self {
+        self.authenticated_flag = authenticated;
+        self
+    }
+
+    pub fn with_groups(mut self, groups: impl IntoIterator<Item = GroupId>) -> Self {
+        self.groups = groups.into_iter().collect();
+        self
+    }
+
+    pub fn with_attributes(mut self, attributes: Attributes) -> Self {
+        self.attributes = attributes;
+        self
+    }
+
+    /// The sender's unverified flag, exactly as received.
+    pub fn authenticated_flag(&self) -> bool {
+        self.authenticated_flag
+    }
+
+    /// Downgrade to unverified claims. The flag is intentionally dropped:
+    /// claims still require an authenticator to become a principal.
+    pub fn into_claims(self) -> PrincipalClaims {
+        PrincipalClaims {
+            subject: self.subject,
+            account: self.account,
+            groups: self.groups,
+            attributes: self.attributes,
+            external_identity: None,
+            actor: None,
+            effective_role: None,
+        }
+    }
 }
 
 /// A principal whose credentials were accepted by an authenticator.
@@ -227,6 +345,9 @@ pub struct VerifiedPrincipal {
     account: AccountId,
     groups: BTreeSet<GroupId>,
     attributes: Attributes,
+    external_identity: Option<ExternalIdentity>,
+    actor: Option<PrincipalId>,
+    effective_role: Option<RoleId>,
 }
 
 impl VerifiedPrincipal {
@@ -236,6 +357,9 @@ impl VerifiedPrincipal {
             account: claims.account,
             groups: claims.groups,
             attributes: claims.attributes,
+            external_identity: claims.external_identity,
+            actor: claims.actor,
+            effective_role: claims.effective_role,
         }
     }
 
@@ -254,17 +378,50 @@ impl VerifiedPrincipal {
     pub fn attributes(&self) -> &Attributes {
         &self.attributes
     }
+
+    /// The verified `(issuer, subject)` link, when one was resolved.
+    pub fn external_identity(&self) -> Option<&ExternalIdentity> {
+        self.external_identity.as_ref()
+    }
+
+    /// Who the subject acts on behalf of, when delegated. The subject
+    /// itself is never rewritten to the actor: both stay distinguishable.
+    pub fn actor(&self) -> Option<&PrincipalId> {
+        self.actor.as_ref()
+    }
+
+    /// The role assumed for this request, when a role session applied.
+    pub fn effective_role(&self) -> Option<&RoleId> {
+        self.effective_role.as_ref()
+    }
 }
 
 /// A verified principal plus the trusted request context.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedContext {
     principal: VerifiedPrincipal,
+    caller: Option<CallerId>,
 }
 
 impl VerifiedContext {
     pub fn from_principal(principal: VerifiedPrincipal) -> Self {
-        Self { principal }
+        Self {
+            principal,
+            caller: None,
+        }
+    }
+
+    /// Attach the calling workload identity, verified from its own
+    /// credential at the boundary. The caller stays distinct from the
+    /// subject: it identifies who placed the call, never who it is for.
+    #[must_use]
+    pub fn with_caller(mut self, caller: CallerId) -> Self {
+        self.caller = Some(caller);
+        self
+    }
+
+    pub fn caller(&self) -> Option<&CallerId> {
+        self.caller.as_ref()
     }
 
     pub fn principal(&self) -> &VerifiedPrincipal {
@@ -285,6 +442,7 @@ pub struct ResourceRef {
     hrn: Hrn,
     account: AccountId,
     attributes: Attributes,
+    generation: Option<ResourceGeneration>,
 }
 
 impl ResourceRef {
@@ -306,12 +464,27 @@ impl ResourceRef {
             hrn,
             account,
             attributes: Attributes::new(),
+            generation: None,
         })
     }
 
     pub fn with_attributes(mut self, attributes: Attributes) -> Self {
         self.attributes = attributes;
         self
+    }
+
+    /// Record the generation the resource owner assigned to this HRN.
+    /// Without it, policy bindings cannot tell a recreated resource from
+    /// the generation they were bound to.
+    pub fn with_generation(mut self, generation: ResourceGeneration) -> Self {
+        self.generation = Some(generation);
+        self
+    }
+
+    /// Generation recorded by the owner, when known. Legacy resources
+    /// constructed with `ResourceRef::new` have none.
+    pub fn generation(&self) -> Option<ResourceGeneration> {
+        self.generation
     }
 
     pub fn hrn(&self) -> &Hrn {
