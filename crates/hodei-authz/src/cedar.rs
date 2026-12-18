@@ -313,13 +313,16 @@ impl CedarAuthorizer {
     /// (the gate evaluation), then the shared mandatory-guarantee table
     /// is applied exactly as the gate applies it. The explained outcome
     /// therefore equals the gate outcome for the same inputs (CTR-09).
+    /// The applied effective revision is derived from `guarantees`;
+    /// `declared_revision` is a caller assertion recorded as
+    /// declared-unverified, never as measured.
     #[must_use]
     pub fn explain(
         &self,
         decision_id: DecisionId,
         request: &AuthorizationRequest,
         guarantees: &GuaranteeContext,
-        applied_revision: Option<EffectiveRevision>,
+        declared_revision: Option<EffectiveRevision>,
     ) -> DecisionExplanation {
         let (outcome, diagnostic) = self.explain_decide(request);
         let engine = EngineExplanation::from_diagnostic(&diagnostic);
@@ -329,7 +332,7 @@ impl CedarAuthorizer {
             engine,
             request,
             guarantees,
-            applied_revision,
+            declared_revision,
         )
     }
 }

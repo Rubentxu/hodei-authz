@@ -148,21 +148,78 @@ fn redact_jwt_shapes(input: &str) -> String {
     out
 }
 
+/// How the effective revision recorded on an explanation relates to
+/// the decision it explains.
+///
+/// Only [`Measured`](Self::Measured) is evidence: the revision was
+/// derived from the guarantee context that drove the decision's own
+/// mandatory-guarantee evaluation (the bound
+/// [`EffectiveRevision`](crate::effective::EffectiveRevision) the gate
+/// checked the policy-revision guarantee against), never from a caller
+/// assertion beside the call. A revision a caller merely declares is
+/// kept visible as [`DeclaredUnverified`](Self::DeclaredUnverified) so
+/// it can be investigated without being mistaken for a measurement,
+/// and a path that binds no revision says [`Absent`](Self::Absent).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppliedEffectiveRevision {
+    /// Derived from the decision path itself.
+    Measured(EffectiveRevision),
+    /// Asserted by the caller; never verified against the decision.
+    DeclaredUnverified(EffectiveRevision),
+    /// The decision path bound no effective revision.
+    Absent,
+}
+
+impl AppliedEffectiveRevision {
+    /// The recorded revision, measured or merely declared.
+    #[must_use]
+    pub fn revision(&self) -> Option<EffectiveRevision> {
+        match self {
+            Self::Measured(revision) | Self::DeclaredUnverified(revision) => Some(*revision),
+            Self::Absent => None,
+        }
+    }
+
+    /// Whether this revision was measured on the decision path.
+    #[must_use]
+    pub fn is_measured(&self) -> bool {
+        matches!(self, Self::Measured(_))
+    }
+
+    /// Whether no revision was recorded at all.
+    #[must_use]
+    pub fn is_absent(&self) -> bool {
+        matches!(self, Self::Absent)
+    }
+
+    fn summary_label(&self) -> String {
+        match self {
+            Self::Measured(revision) => revision.effective().get().to_string(),
+            Self::DeclaredUnverified(revision) => {
+                format!("declared-unverified {}", revision.effective().get())
+            }
+            Self::Absent => "none".to_string(),
+        }
+    }
+}
+
 /// Versions and configuration actually applied to one explanation.
 ///
 /// An explanation that cannot say which configuration schema and which
 /// effective policy revision it ran under is not evidence: both are
 /// recorded here, redacted by construction (schema numbers and revisions
-/// are not secrets).
+/// are not secrets). The revision keeps its provenance
+/// ([`AppliedEffectiveRevision`]) so a caller-declared value can never
+/// dress up as the revision the decision was measured at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppliedVersions {
     config_schema_version: u32,
-    effective_revision: Option<EffectiveRevision>,
+    effective_revision: AppliedEffectiveRevision,
 }
 
 impl AppliedVersions {
     #[must_use]
-    pub fn new(effective_revision: Option<EffectiveRevision>) -> Self {
+    pub fn new(effective_revision: AppliedEffectiveRevision) -> Self {
         Self {
             config_schema_version: CONFIG_SCHEMA_VERSION,
             effective_revision,
@@ -174,8 +231,22 @@ impl AppliedVersions {
         self.config_schema_version
     }
 
+    /// The effective revision measured on the decision path, when the
+    /// path bound one. Declared-unverified assertions are deliberately
+    /// not reported here; see [`applied_effective_revision`](Self::applied_effective_revision).
     #[must_use]
     pub fn effective_revision(&self) -> Option<EffectiveRevision> {
+        match self.effective_revision {
+            AppliedEffectiveRevision::Measured(revision) => Some(revision),
+            AppliedEffectiveRevision::DeclaredUnverified(_) | AppliedEffectiveRevision::Absent => {
+                None
+            }
+        }
+    }
+
+    /// The recorded effective revision with its provenance.
+    #[must_use]
+    pub fn applied_effective_revision(&self) -> AppliedEffectiveRevision {
         self.effective_revision
     }
 }
@@ -351,11 +422,7 @@ impl DecisionExplanation {
     #[must_use]
     pub fn summary(&self) -> String {
         let satisfied = self.guarantees.iter().filter(|g| g.satisfied()).count();
-        let revision = self
-            .applied
-            .effective_revision
-            .map(|r| r.effective().get().to_string())
-            .unwrap_or_else(|| "none".to_string());
+        let revision = self.applied.effective_revision.summary_label();
         format!(
             "decision {}: {:?} (config v{}, effective revision {}, guarantees {}/{} satisfied)",
             self.decision_id,
@@ -381,6 +448,12 @@ const ALL_GUARANTEES: [MandatoryGuarantee; 6] = [
 /// is the single construction path: both the generic [`Explainer`] and
 /// the Cedar-backed explanation funnel here, so guarantee labour and
 /// the decision table cannot drift between them.
+///
+/// The applied effective revision is derived here from `guarantees` —
+/// the very context the mandatory-guarantee evaluation below runs
+/// against — never taken on the caller's word: a bound revision is
+/// recorded as measured, a merely declared one stays labelled
+/// declared-unverified, and no binding at all says absent.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_explanation(
     decision_id: DecisionId,
@@ -388,7 +461,7 @@ pub(crate) fn build_explanation(
     engine: EngineExplanation,
     request: &AuthorizationRequest,
     guarantees: &GuaranteeContext,
-    applied_revision: Option<EffectiveRevision>,
+    declared_revision: Option<EffectiveRevision>,
 ) -> DecisionExplanation {
     let labeled = mandatory_failures_labeled(request, guarantees);
     let failures: Vec<IndeterminateReason> =
@@ -412,13 +485,24 @@ pub(crate) fn build_explanation(
             }
         })
         .collect();
+    // Measured only from the context that drove this decision: the
+    // bound revision the policy-revision guarantee was checked
+    // against. A caller declaration never upgrades to measured.
+    let measured = guarantees
+        .effective_revision()
+        .filter(|_| guarantees.binding().is_some());
+    let applied_revision = match (measured, declared_revision) {
+        (Some(revision), _) => AppliedEffectiveRevision::Measured(revision),
+        (None, Some(declared)) => AppliedEffectiveRevision::DeclaredUnverified(declared),
+        (None, None) => AppliedEffectiveRevision::Absent,
+    };
     DecisionExplanation {
         decision_id,
         outcome,
         engine,
         guarantees: reports,
         failures,
-        applied: AppliedVersions::new(applied_revision.or_else(|| guarantees.effective_revision())),
+        applied: AppliedVersions::new(applied_revision),
     }
 }
 
@@ -439,16 +523,18 @@ impl<'a> Explainer<'a> {
     }
 
     /// Explain one request under one guarantee context. `decision_id`
-    /// is supplied by composition code (the core mints nothing);
-    /// `applied_revision`, when given, is recorded as the applied
-    /// effective revision and falls back to the guarantee context's.
+    /// is supplied by composition code (the core mints nothing). The
+    /// recorded effective revision is derived from `guarantees` (the
+    /// bound revision the decision was checked against); `declared_revision`,
+    /// when given, is only a caller assertion and is recorded as
+    /// declared-unverified unless the context already measured one.
     #[must_use]
     pub fn explain(
         &self,
         decision_id: DecisionId,
         request: &AuthorizationRequest,
         guarantees: &GuaranteeContext,
-        applied_revision: Option<EffectiveRevision>,
+        declared_revision: Option<EffectiveRevision>,
     ) -> DecisionExplanation {
         let outcome = self.authorizer.decide(request);
         build_explanation(
@@ -457,7 +543,7 @@ impl<'a> Explainer<'a> {
             EngineExplanation::default(),
             request,
             guarantees,
-            applied_revision,
+            declared_revision,
         )
     }
 }
@@ -605,11 +691,28 @@ mod tests {
 
     #[test]
     fn sanitize_redacts_bearer_and_jwt_canaries() {
-        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3AA3PlFUP0THsR8";
+        // A JWT-shaped canary: three base64url segments (header,
+        // payload, signature) with plausible content, so the redactor
+        // must recognize the shape itself; feeding an already-redacted
+        // marker would pass vacuously.
+        let jwt = concat!(
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.",
+            "eyJzdWIiOiJjYW5hcnkta2V5Iiwicm9sZSI6InJlYWRlciJ9.",
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV"
+        );
+        assert_eq!(jwt.matches('.').count(), 2, "canary keeps JWT shape: {jwt}");
         let input = format!("evaluation failed for Bearer {CANARY} and {jwt}");
         let output = sanitize_diagnostic(&input);
         assert!(!output.contains(CANARY), "bearer canary leaked: {output}");
-        assert!(!output.contains("eyJhbGci"), "jwt canary leaked: {output}");
+        assert!(!output.contains(jwt), "jwt canary leaked: {output}");
+        assert!(
+            !output.contains("SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV"),
+            "jwt signature leaked: {output}"
+        );
+        assert!(
+            !output.contains("eyJzdWIiOiJjYW5hcnkta2V5"),
+            "jwt payload leaked: {output}"
+        );
         assert!(output.contains("<redacted>"));
     }
 

@@ -18,13 +18,13 @@ use async_trait::async_trait;
 use cedar_policy::{Entities, EntityId, EntityTypeName, EntityUid};
 use hodei_authz::hodei_hrn::Hrn;
 use hodei_authz::{
-    AccountId, ActionId, AttributeValue, AuthenticationError, AuthorityId, AuthorizationOutcome,
-    AuthorizationRequest, Authorizer, CONFIG_SCHEMA_VERSION, CedarAuthorizer, CedarEntityMapper,
-    CedarMappingError, Credentials, DecisionId, EffectiveRevision, Explainer, FreshnessPolicy,
-    GuaranteeContext, GuaranteedAuthorizer, IndeterminateReason, PREVIEW_SCOPE_LABEL, Permit,
-    PolicyBinding, PolicyId, PolicyRevision, PreviewScenario, PrincipalAuthenticator,
-    PrincipalClaims, PrincipalId, ResourceGeneration, ResourceRef, VerifiedContext,
-    preview_scenarios, verify_principal,
+    AccountId, ActionId, AppliedEffectiveRevision, AttributeValue, AuthenticationError,
+    AuthorityId, AuthorizationOutcome, AuthorizationRequest, Authorizer, CONFIG_SCHEMA_VERSION,
+    CedarAuthorizer, CedarEntityMapper, CedarMappingError, Credentials, DecisionId,
+    EffectiveRevision, Explainer, FreshnessPolicy, GuaranteeContext, GuaranteedAuthorizer,
+    IndeterminateReason, PREVIEW_SCOPE_LABEL, Permit, PolicyBinding, PolicyId, PolicyRevision,
+    PreviewScenario, PrincipalAuthenticator, PrincipalClaims, PrincipalId, ResourceGeneration,
+    ResourceRef, VerifiedContext, preview_scenarios, verify_principal,
 };
 
 const NOW: i64 = 1_700_000_000;
@@ -265,13 +265,25 @@ async fn explanation_matches_the_gate_at_guarantee_limits() {
 async fn explanation_reports_deciding_policies_and_applied_versions() {
     let cedar = authorizer();
     let request = request_for(Some("reader"), true).await;
+    // Bound path: revision 7 comes from the binding the guarantee
+    // evaluation checks this decision against, not from a caller
+    // assertion beside the call.
+    let binding = PolicyBinding::new(
+        AuthorityId::new("policies").expect("authority"),
+        request.resource().hrn().clone(),
+        ResourceGeneration::new(1).expect("generation"),
+        PolicyId::new("repo-readers").expect("policy"),
+        PolicyRevision::new(7).expect("revision"),
+    );
+    let bound = fresh_guarantees().with_binding(
+        binding,
+        EffectiveRevision::converged(PolicyRevision::new(7).expect("revision")),
+    );
     let explanation = cedar.explain(
         DecisionId::new("dec-allow").expect("decision id"),
         &request,
-        &fresh_guarantees(),
-        Some(EffectiveRevision::converged(
-            PolicyRevision::new(7).expect("revision"),
-        )),
+        &bound,
+        None,
     );
     assert_eq!(explanation.outcome(), &AuthorizationOutcome::Permit);
     assert!(
@@ -286,12 +298,40 @@ async fn explanation_reports_deciding_policies_and_applied_versions() {
         explanation
             .applied()
             .effective_revision()
-            .expect("revision")
+            .expect("revision measured on the bound path")
             .effective()
             .get(),
         7
     );
+    assert_eq!(
+        explanation.applied().applied_effective_revision(),
+        AppliedEffectiveRevision::Measured(EffectiveRevision::converged(
+            PolicyRevision::new(7).expect("revision")
+        ))
+    );
     assert!(explanation.summary().contains("dec-allow"));
+    // A merely declared revision never dresses up as measured: with no
+    // binding on the decision path it stays declared-unverified.
+    let declared = cedar.explain(
+        DecisionId::new("dec-declared").expect("decision id"),
+        &request,
+        &fresh_guarantees(),
+        Some(EffectiveRevision::converged(
+            PolicyRevision::new(9).expect("revision"),
+        )),
+    );
+    assert_eq!(
+        declared.applied().applied_effective_revision(),
+        AppliedEffectiveRevision::DeclaredUnverified(EffectiveRevision::converged(
+            PolicyRevision::new(9).expect("revision")
+        ))
+    );
+    assert_eq!(
+        declared.applied().effective_revision(),
+        None,
+        "a caller assertion is not a measured revision"
+    );
+    assert!(declared.summary().contains("declared-unverified 9"));
     assert!(!explanation.degraded());
     assert!(
         explanation.guarantees().iter().all(|g| g.satisfied()),

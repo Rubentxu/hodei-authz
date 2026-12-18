@@ -22,9 +22,9 @@ use hodei_authz::{
     RoleId, RoleSessionId, VerifiedContext, verify_principal,
 };
 use hodei_iam::{
-    AdminError, AuditOutcome, CurrentRevocations, DelegationId, IamAdminService, IamData,
-    IamStore as _, IdempotencyKey, IdentityStatus, InMemoryIamStore, RoleSessionError, RoleTrust,
-    apply_current_revocations,
+    AdminError, AssignmentRecord, AssignmentTarget, AuditOutcome, CurrentRevocations, DelegationId,
+    IamAdminService, IamData, IamSnapshot, IamStore as _, IdempotencyKey, IdentityStatus,
+    InMemoryIamStore, RoleDefinitionRecord, RoleSessionError, RoleTrust, apply_current_revocations,
 };
 
 const ISSUER: &str = "https://idp.example.test";
@@ -64,6 +64,8 @@ permit(principal in Iam::Group::"hrn:hodei:iam::acme:Group/iam-admins", action =
 permit(principal in Iam::Group::"hrn:hodei:iam::acme:Group/iam-admins", action == Iam::Action::"DefineRole", resource);
 permit(principal in Iam::Group::"hrn:hodei:iam::acme:Group/iam-admins", action == Iam::Action::"AssignRole", resource);
 permit(principal in Iam::Group::"hrn:hodei:iam::acme:Group/iam-admins", action == Iam::Action::"RevokeRoleSession", resource);
+permit(principal in Iam::Group::"hrn:hodei:iam::acme:Group/iam-admins", action == Iam::Action::"DeactivateRole", resource);
+permit(principal in Iam::Group::"hrn:hodei:iam::acme:Group/iam-admins", action == Iam::Action::"UnassignRole", resource);
 permit(principal in Iam::Group::"hrn:hodei:iam::acme:Group/iam-admins", action == Iam::Action::"QueryAudit", resource);
 permit(principal == Iam::User::"hrn:hodei:iam::acme:User/bob", action == Iam::Action::"AssumeRole", resource);
 "#;
@@ -356,6 +358,10 @@ async fn restore_never_resurrects_a_revoked_grant() {
     };
     let report = store.restore_snapshot(snapshot, &current);
     assert_eq!(report.role_sessions_kept_revoked, 1);
+    assert!(
+        report.revision_clamped,
+        "the snapshot revision was below the current one: the report must shout the clamp"
+    );
     assert_eq!(
         service.validate_role_session(&session_id, 1100, &FreshnessPolicy::authoritative()),
         Err(RoleSessionError::Revoked("explicitly revoked".to_string())),
@@ -414,19 +420,61 @@ fn revocation_guard_covers_delegations_and_suspensions() {
             attributes: Default::default(),
         },
     );
+    // An active role trusting bob and a live policy attachment, both
+    // since withdrawn/deactivated in the current state.
+    data.roles.insert(
+        (account(), role("operator")),
+        RoleDefinitionRecord {
+            account: account(),
+            role: role("operator"),
+            trust: RoleTrust {
+                principals: BTreeSet::from([principal("bob")]),
+                groups: BTreeSet::new(),
+                origins: BTreeSet::from([ISSUER.to_string()]),
+            },
+            ceiling: ceiling(),
+            max_duration_secs: 3600,
+            active: true,
+        },
+    );
+    let policy_assignment = AssignmentRecord {
+        account: account(),
+        target: AssignmentTarget::Principal(principal("bob")),
+        policy_id: "repo-readers".to_string(),
+    };
+    data.assignments.insert(policy_assignment.clone());
 
     let current = CurrentRevocations {
         delegations: BTreeSet::from([delegation_id.clone()]),
         suspended_subjects: BTreeSet::from([principal("bob")]),
+        deactivated_roles: BTreeSet::from([(account(), role("operator"))]),
+        removed_role_assignments: BTreeSet::from([(account(), role("operator"), principal("bob"))]),
+        removed_policy_assignments: BTreeSet::from([policy_assignment]),
         ..Default::default()
     };
     let report = apply_current_revocations(&mut data, &current);
     assert_eq!(report.delegations_kept_revoked, 1);
     assert_eq!(report.identities_kept_suspended, 1);
+    assert_eq!(report.roles_kept_deactivated, 1);
+    assert_eq!(report.role_assignments_kept_removed, 1);
+    assert_eq!(report.policy_assignments_kept_removed, 1);
     assert!(data.delegations[&delegation_id].revoked);
     assert_eq!(
         data.identities[&principal("bob")].status,
         IdentityStatus::Suspended
+    );
+    let restored_role = &data.roles[&(account(), role("operator"))];
+    assert!(
+        !restored_role.active,
+        "a deactivated role never comes back active"
+    );
+    assert!(
+        !restored_role.trust.principals.contains(&principal("bob")),
+        "a withdrawn role assignment never comes back trusted"
+    );
+    assert!(
+        data.assignments.is_empty(),
+        "a withdrawn policy assignment never comes back attached"
     );
 
     // Already-revoked records in the snapshot are not counted again:
@@ -434,5 +482,145 @@ fn revocation_guard_covers_delegations_and_suspensions() {
     let again = apply_current_revocations(&mut data, &current);
     assert_eq!(again.delegations_kept_revoked, 0);
     assert_eq!(again.identities_kept_suspended, 0);
+    assert_eq!(again.roles_kept_deactivated, 0);
+    assert_eq!(again.role_assignments_kept_removed, 0);
+    assert_eq!(again.policy_assignments_kept_removed, 0);
     let _session: Option<RoleSessionId> = None;
+}
+
+#[test]
+fn restore_reports_revision_clamp_in_the_report() {
+    let store = InMemoryIamStore::new();
+    let newer = store.restore_snapshot(
+        IamSnapshot::new(IamData::default(), 5),
+        &CurrentRevocations::default(),
+    );
+    assert!(
+        !newer.revision_clamped,
+        "a snapshot ahead of the store is not clamped"
+    );
+    assert_eq!(store.revision(), 5);
+
+    let clamped = store.restore_snapshot(
+        IamSnapshot::new(IamData::default(), 3),
+        &CurrentRevocations::default(),
+    );
+    assert!(
+        clamped.revision_clamped,
+        "restoring an older snapshot reports the clamp in the report itself"
+    );
+    assert_eq!(store.revision(), 5, "the revision never moves backwards");
+}
+
+#[tokio::test]
+async fn restore_never_resurrects_a_deactivated_role_or_assignment() {
+    let (store, service) = service();
+    bootstrap(&service).await;
+    let root = context_for(service.clone(), "root").await;
+    link_user(&service, &root, "bob").await;
+    let bob = context_for(service.clone(), "bob").await;
+
+    service
+        .define_role(
+            &root,
+            key("def-operator-bi"),
+            service.current_revision(),
+            role("operator"),
+            RoleTrust {
+                principals: BTreeSet::from([principal("root")]),
+                groups: BTreeSet::new(),
+                origins: BTreeSet::from([ISSUER.to_string()]),
+            },
+            ceiling(),
+            3600,
+        )
+        .await
+        .expect("admin defines operator");
+    service
+        .assign_role(
+            &root,
+            key("assign-bob-bi"),
+            service.current_revision(),
+            role("operator"),
+            principal("bob"),
+        )
+        .await
+        .expect("admin assigns operator to bob");
+    let assumed = service
+        .assume_role(
+            &bob,
+            key("bob-assume-bi"),
+            service.current_revision(),
+            role("operator"),
+            ceiling(),
+            600,
+            1000,
+            Some(LoginSessionId::new("login-bob-bi").unwrap()),
+        )
+        .await
+        .expect("bob assumes operator");
+    let session_id = assumed.session.id().clone();
+    assert!(
+        service
+            .validate_role_session(&session_id, 1100, &FreshnessPolicy::authoritative())
+            .is_ok(),
+        "the fresh session validates before withdrawal"
+    );
+
+    // Snapshot while role and assignment are live, then deactivate
+    // the role and withdraw the assignment for real.
+    let snapshot = store.snapshot();
+    service
+        .deactivate_role(
+            &root,
+            key("deactivate-operator"),
+            service.current_revision(),
+            role("operator"),
+        )
+        .await
+        .expect("admin deactivates operator");
+    service
+        .unassign_role(
+            &root,
+            key("unassign-bob-bi"),
+            service.current_revision(),
+            role("operator"),
+            principal("bob"),
+        )
+        .await
+        .expect("admin withdraws bob's assignment");
+
+    // Restoring the old snapshot under the current revocations must
+    // not resurrect either concession: the report counts both, the
+    // live session denies at validation and a new assumption denies.
+    let current = CurrentRevocations {
+        deactivated_roles: BTreeSet::from([(account(), role("operator"))]),
+        removed_role_assignments: BTreeSet::from([(account(), role("operator"), principal("bob"))]),
+        ..Default::default()
+    };
+    let report = store.restore_snapshot(snapshot, &current);
+    assert_eq!(report.roles_kept_deactivated, 1);
+    assert_eq!(report.role_assignments_kept_removed, 1);
+    assert!(report.revision_clamped);
+    assert_eq!(
+        service.validate_role_session(&session_id, 1100, &FreshnessPolicy::authoritative()),
+        Err(RoleSessionError::Revoked("role deactivated".to_string())),
+        "restoring old data must never resurrect a deactivated role"
+    );
+    let reassumed = service
+        .assume_role(
+            &bob,
+            key("bob-reassume-bi"),
+            service.current_revision(),
+            role("operator"),
+            ceiling(),
+            600,
+            1000,
+            Some(LoginSessionId::new("login-bob-bi-2").unwrap()),
+        )
+        .await;
+    assert!(
+        matches!(reassumed, Err(AdminError::RoleInactive(_))),
+        "a new assumption on the restored state must deny: {reassumed:?}"
+    );
 }

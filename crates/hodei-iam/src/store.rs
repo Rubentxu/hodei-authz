@@ -536,13 +536,23 @@ impl IamStore for InMemoryIamStore {
 /// by whoever performs a restore outside this process (a backup
 /// restore, a re-provisioned store). Restoring old data must revalidate
 /// against this set: a grant revoked since the snapshot was taken stays
-/// revoked, never silently resurrected (HSP-577, AC#7).
+/// revoked, never silently resurrected (HSP-577, AC#7). The set covers
+/// every concession kind a restore could resurrect: role sessions,
+/// delegations, deactivated origins, suspended identities, deactivated
+/// roles, withdrawn role assignments and withdrawn policy assignments.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CurrentRevocations {
     pub role_sessions: BTreeSet<RoleSessionId>,
     pub delegations: BTreeSet<DelegationId>,
     pub deactivated_origins: BTreeSet<String>,
     pub suspended_subjects: BTreeSet<PrincipalId>,
+    /// `(account, role)` definitions deactivated in the current state.
+    pub deactivated_roles: BTreeSet<(AccountId, RoleId)>,
+    /// `(account, role, principal)` role assignments withdrawn from a
+    /// role's trust in the current state.
+    pub removed_role_assignments: BTreeSet<(AccountId, RoleId, PrincipalId)>,
+    /// Policy attachments withdrawn in the current state.
+    pub removed_policy_assignments: BTreeSet<AssignmentRecord>,
 }
 
 /// What a guarded restore refused to resurrect. Every count is a fact
@@ -554,6 +564,14 @@ pub struct RestorationReport {
     pub delegations_kept_revoked: usize,
     pub origins_kept_deactivated: usize,
     pub identities_kept_suspended: usize,
+    pub roles_kept_deactivated: usize,
+    pub role_assignments_kept_removed: usize,
+    pub policy_assignments_kept_removed: usize,
+    /// Whether the snapshot revision was below the current revision
+    /// and had to be clamped up to it (`max`), so the restore's
+    /// history discontinuity is visible in the report itself and not
+    /// only in the audit event.
+    pub revision_clamped: bool,
 }
 
 /// Force every currently-revoked grant in `data` back to revoked.
@@ -591,6 +609,26 @@ pub fn apply_current_revocations(
         {
             record.status = IdentityStatus::Suspended;
             report.identities_kept_suspended += 1;
+        }
+    }
+    for (account, role) in &current.deactivated_roles {
+        if let Some(definition) = data.roles.get_mut(&(account.clone(), role.clone()))
+            && definition.active
+        {
+            definition.active = false;
+            report.roles_kept_deactivated += 1;
+        }
+    }
+    for (account, role, subject) in &current.removed_role_assignments {
+        if let Some(definition) = data.roles.get_mut(&(account.clone(), role.clone()))
+            && definition.trust.principals.remove(subject)
+        {
+            report.role_assignments_kept_removed += 1;
+        }
+    }
+    for record in &current.removed_policy_assignments {
+        if data.assignments.remove(record) {
+            report.policy_assignments_kept_removed += 1;
         }
     }
     report
@@ -638,12 +676,15 @@ impl InMemoryIamStore {
     /// Restore a snapshot under the current revocations.
     ///
     /// Semantics, stated plainly:
-    /// - grants revoked, origins deactivated or identities suspended
-    ///   in `current` are forced back in `snapshot` (counted in the
-    ///   returned [`RestorationReport`]); nothing revoked comes back
-    ///   merely because the snapshot predates the revocation;
-    /// - the revision never moves backwards (`max` of both), so an
-    ///   expected-revision writer cannot replay pre-restore writes;
+    /// - grants revoked, origins deactivated, identities suspended,
+    ///   roles deactivated or assignments withdrawn in `current` are
+    ///   forced back in `snapshot` (counted in the returned
+    ///   [`RestorationReport`]); nothing revoked comes back merely
+    ///   because the snapshot predates the revocation;
+    /// - the revision never moves backwards (`max` of both, shouted
+    ///   in `RestorationReport::revision_clamped` when the snapshot
+    ///   was the older one), so an expected-revision writer cannot
+    ///   replay pre-restore writes;
     /// - idempotency entries are dropped: their stored results belong
     ///   to the pre-restore history and replaying them after a restore
     ///   would report outcomes that may no longer hold;
@@ -654,8 +695,9 @@ impl InMemoryIamStore {
         mut snapshot: IamSnapshot,
         current: &CurrentRevocations,
     ) -> RestorationReport {
-        let report = apply_current_revocations(&mut snapshot.data, current);
+        let mut report = apply_current_revocations(&mut snapshot.data, current);
         let mut state = self.lock();
+        report.revision_clamped = snapshot.revision < state.revision;
         state.data = snapshot.data;
         state.revision = state.revision.max(snapshot.revision);
         state.entries.clear();

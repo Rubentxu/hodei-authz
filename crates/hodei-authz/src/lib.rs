@@ -61,9 +61,9 @@ pub use effective::{
     PermitError, mandatory_failures, mandatory_failures_labeled,
 };
 pub use explain::{
-    AppliedVersions, DecisionExplanation, DecisionId, EngineExplanation, Explainer,
-    GuaranteeReport, GuaranteeStatus, PREVIEW_SCOPE_LABEL, PreviewReport, PreviewScenario,
-    ScenarioDiff, preview_scenarios, sanitize_diagnostic,
+    AppliedEffectiveRevision, AppliedVersions, DecisionExplanation, DecisionId, EngineExplanation,
+    Explainer, GuaranteeReport, GuaranteeStatus, PREVIEW_SCOPE_LABEL, PreviewReport,
+    PreviewScenario, ScenarioDiff, preview_scenarios, sanitize_diagnostic,
 };
 #[cfg(feature = "local")]
 pub use hrn_mapper::HrnCedarMapper;
