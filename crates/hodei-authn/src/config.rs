@@ -480,7 +480,7 @@ impl ProviderConfig {
 /// development and the fixture IdP. Userinfo and fragments are refused:
 /// an issuer with either could never match discovery byte-for-byte in a
 /// trustworthy way.
-fn valid_endpoint(value: &str, is_issuer: bool) -> bool {
+pub(crate) fn valid_endpoint(value: &str, is_issuer: bool) -> bool {
     if value.is_empty()
         || value.len() > 1024
         || value.chars().any(|c| c.is_control() || c.is_whitespace())

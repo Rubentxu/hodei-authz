@@ -1,6 +1,6 @@
 [package]
 name = "hodei-authn"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 authors = ["Ruben Dario Cabrera Garcia <rubentxu74@gmail.com>"]
 description = "Reusable human authentication (OIDC Code+PKCE) for Hodei: provider selection, verified issuer-subject linking and bounded JWKS rotation"

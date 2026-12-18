@@ -39,7 +39,7 @@ pub(crate) fn hash_state(state: &str) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn random_hex() -> String {
+pub(crate) fn random_hex() -> String {
     Uuid::new_v4().simple().to_string()
 }
 
@@ -47,7 +47,7 @@ fn pkce_challenge(verifier: &SecretText) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.expose().as_bytes()))
 }
 
-fn percent_encode(value: &str) -> String {
+pub(crate) fn percent_encode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
         match byte {
@@ -133,15 +133,22 @@ impl fmt::Debug for CallbackParams {
 }
 
 /// Tokens from a completed exchange, kept apart from the verified
-/// principal. The caller hands these to its session issuer (a later
-/// concern, HSP-571) and drops them; nothing here is stored in a
-/// `VerifiedContext` (AC#4).
+/// principal. The session layer (`SessionService::start`, HSP-571)
+/// retains the refresh token and the last `id_token` (as the
+/// federated-logout hint) inside the server-side session record and
+/// drops the rest; nothing here is stored in a `VerifiedContext`
+/// (AC#4).
 #[derive(Clone)]
 pub struct LoginTokens {
     /// The verified-at-exchange `id_token`.
     pub id_token: SecretText,
     /// Access token when the provider issued one.
     pub access_token: Option<SecretText>,
+    /// Refresh token when the provider granted one. Rotated by the
+    /// session layer on each refresh; never exposed to browsers.
+    pub refresh_token: Option<SecretText>,
+    /// Provider-declared lifetime in seconds, when present.
+    pub expires_in: Option<u64>,
 }
 
 impl fmt::Debug for LoginTokens {
@@ -152,6 +159,11 @@ impl fmt::Debug for LoginTokens {
                 "access_token",
                 &self.access_token.as_ref().map(|_| "<redacted>"),
             )
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("expires_in", &self.expires_in)
             .finish()
     }
 }
@@ -477,6 +489,8 @@ impl OidcLoginFlow {
             tokens: LoginTokens {
                 id_token: response.id_token,
                 access_token: response.access_token,
+                refresh_token: response.refresh_token,
+                expires_in: response.expires_in,
             },
         })
     }
@@ -506,6 +520,60 @@ impl OidcLoginFlow {
         .await
         .map_err(|_| AuthnError::InvalidToken(InvalidTokenReason::AccountMismatch))?;
         Ok((principal, outcome.tokens))
+    }
+
+    /// Refresh a login with a previously granted refresh token.
+    ///
+    /// The fresh `id_token` is verified exactly like the login one
+    /// (signature, issuer, audience, expiry) and re-resolved through
+    /// the link port, so a refresh can never resurrect a principal
+    /// whose link was withdrawn or whose evidence changed: the
+    /// session layer compares the outcome against its snapshot and
+    /// fails closed on any difference. There is no transaction and
+    /// therefore no nonce to check on this path.
+    pub async fn refresh_login(
+        &self,
+        provider_id: &ProviderId,
+        refresh_token: &SecretText,
+    ) -> Result<LoginOutcome, AuthnError> {
+        let provider = self
+            .registry
+            .select(provider_id, TokenPurpose::HumanLogin)?;
+        let client_id = provider
+            .client_id
+            .as_deref()
+            .ok_or(AuthnError::MissingCapability(
+                "login provider without client_id",
+            ))?;
+        let response: TokenResponse = self.token_endpoint.refresh(provider, refresh_token).await?;
+        let verified = verify_token(
+            provider,
+            response.id_token.expose(),
+            &self.registry.keys,
+            client_id,
+        )
+        .await?;
+        let claims = self.registry.resolve_claims(provider, verified).await?;
+        Ok(LoginOutcome {
+            claims,
+            tokens: LoginTokens {
+                id_token: response.id_token,
+                access_token: response.access_token,
+                refresh_token: response.refresh_token,
+                expires_in: response.expires_in,
+            },
+        })
+    }
+}
+
+#[async_trait]
+impl crate::session::SessionRefresher for OidcLoginFlow {
+    async fn refresh_login(
+        &self,
+        provider_id: &ProviderId,
+        refresh_token: &SecretText,
+    ) -> Result<LoginOutcome, AuthnError> {
+        OidcLoginFlow::refresh_login(self, provider_id, refresh_token).await
     }
 }
 

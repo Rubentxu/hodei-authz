@@ -83,6 +83,10 @@ struct FixtureState {
     error_echoes_verifier: bool,
     code_counter: u64,
     authorize_queries: Vec<String>,
+    refresh_tokens: HashMap<String, FixtureUser>,
+    refresh_counter: u64,
+    refresh_calls: usize,
+    omit_id_token_on_refresh: bool,
 }
 
 struct FixtureIdp {
@@ -265,6 +269,36 @@ fn sign_id_token(state: &FixtureState, base: &str, pending: &PendingCode) -> Str
     .expect("sign fixture token")
 }
 
+fn sign_refresh_token(
+    state: &FixtureState,
+    base: &str,
+    user: &FixtureUser,
+    client_id: &str,
+) -> String {
+    let key = state
+        .keys
+        .iter()
+        .find(|k| k.kid == state.active_kid)
+        .expect("fixture signing key exists");
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    header.kid = Some(state.active_kid.clone());
+    let claims = json!({
+        "iss": base,
+        "aud": client_id,
+        "sub": user.sub,
+        "email": user.email,
+        "name": "Fixture User",
+        "iat": 1_700_000_000,
+        "exp": FAR_FUTURE_EXP,
+    });
+    jsonwebtoken::encode(
+        &header,
+        &claims,
+        &jsonwebtoken::EncodingKey::from_rsa_pem(key.pem.as_bytes()).expect("fixture PEM"),
+    )
+    .expect("sign fixture refresh token")
+}
+
 async fn handle_conn(
     mut stream: TcpStream,
     state: Arc<Mutex<FixtureState>>,
@@ -281,6 +315,7 @@ async fn handle_conn(
                 "authorization_endpoint": format!("{base}/authorize"),
                 "token_endpoint": format!("{base}/token"),
                 "jwks_uri": format!("{base}/jwks"),
+                "end_session_endpoint": format!("{base}/endsession"),
                 "response_types_supported": ["code"],
                 "code_challenge_methods_supported": ["S256"],
             });
@@ -356,42 +391,82 @@ async fn handle_conn(
                 }
             }
         }
+        ("GET", "/endsession") => {
+            write_response(&mut stream, 200, "text/plain", "ended", None).await
+        }
         ("POST", "/token") => {
             let params = parse_params(&body);
             let (status, message) = {
                 let mut guard = state.lock().unwrap();
-                let code = params.get("code").cloned().unwrap_or_default();
-                let verifier = params.get("code_verifier").cloned().unwrap_or_default();
-                let reject = |guard: &FixtureState| {
-                    if guard.error_echoes_verifier {
-                        json!({ "error": "invalid_grant", "error_description": verifier })
-                            .to_string()
-                    } else {
-                        json!({ "error": "invalid_grant" }).to_string()
-                    }
-                };
-                match guard.codes.remove(&code) {
-                    None => (400, reject(&guard)),
-                    Some(pending) => {
-                        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-                        let valid = challenge == pending.challenge
-                            && params.get("grant_type").map(String::as_str)
-                                == Some("authorization_code")
-                            && params.get("redirect_uri").map(String::as_str)
-                                == Some(pending.redirect_uri.as_str())
-                            && params.get("client_id").map(String::as_str)
-                                == Some(pending.client_id.as_str());
-                        if !valid {
-                            (400, reject(&guard))
-                        } else {
-                            let id_token = sign_id_token(&guard, &base, &pending);
-                            let payload = json!({
+                if params.get("grant_type").map(String::as_str) == Some("refresh_token") {
+                    guard.refresh_calls += 1;
+                    let presented = params.get("refresh_token").cloned().unwrap_or_default();
+                    match guard.refresh_tokens.remove(&presented) {
+                        None => (400, json!({ "error": "invalid_grant" }).to_string()),
+                        Some(user) => {
+                            guard.refresh_counter += 1;
+                            let rotated =
+                                format!("fixture-refresh-CANARY-{}", guard.refresh_counter);
+                            guard.refresh_tokens.insert(rotated.clone(), user.clone());
+                            let client_id = params
+                                .get("client_id")
+                                .cloned()
+                                .unwrap_or_else(|| "hodei-web".to_string());
+                            let mut payload = json!({
                                 "access_token": "fixture-access-CANARY",
-                                "id_token": id_token,
                                 "token_type": "Bearer",
                                 "expires_in": 3600,
+                                "refresh_token": rotated,
                             });
+                            if !guard.omit_id_token_on_refresh {
+                                payload["id_token"] =
+                                    json!(sign_refresh_token(&guard, &base, &user, &client_id));
+                            }
                             (200, payload.to_string())
+                        }
+                    }
+                } else {
+                    let code = params.get("code").cloned().unwrap_or_default();
+                    let verifier = params.get("code_verifier").cloned().unwrap_or_default();
+                    let reject = |guard: &FixtureState| {
+                        if guard.error_echoes_verifier {
+                            json!({ "error": "invalid_grant", "error_description": verifier })
+                                .to_string()
+                        } else {
+                            json!({ "error": "invalid_grant" }).to_string()
+                        }
+                    };
+                    match guard.codes.remove(&code) {
+                        None => (400, reject(&guard)),
+                        Some(pending) => {
+                            let challenge =
+                                URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+                            let valid = challenge == pending.challenge
+                                && params.get("grant_type").map(String::as_str)
+                                    == Some("authorization_code")
+                                && params.get("redirect_uri").map(String::as_str)
+                                    == Some(pending.redirect_uri.as_str())
+                                && params.get("client_id").map(String::as_str)
+                                    == Some(pending.client_id.as_str());
+                            if !valid {
+                                (400, reject(&guard))
+                            } else {
+                                let id_token = sign_id_token(&guard, &base, &pending);
+                                guard.refresh_counter += 1;
+                                let refresh_token =
+                                    format!("fixture-refresh-CANARY-{}", guard.refresh_counter);
+                                guard
+                                    .refresh_tokens
+                                    .insert(refresh_token.clone(), pending.user.clone());
+                                let payload = json!({
+                                    "access_token": "fixture-access-CANARY",
+                                    "id_token": id_token,
+                                    "refresh_token": refresh_token,
+                                    "token_type": "Bearer",
+                                    "expires_in": 3600,
+                                });
+                                (200, payload.to_string())
+                            }
                         }
                     }
                 }
@@ -427,7 +502,7 @@ impl Clock for TestClock {
 
 #[derive(Default)]
 struct SpyResolver {
-    links: HashMap<(String, String), LinkedIdentity>,
+    links: Mutex<HashMap<(String, String), LinkedIdentity>>,
     calls: Mutex<Vec<(String, String)>>,
 }
 
@@ -442,7 +517,7 @@ impl IdentityLinkResolver for SpyResolver {
             external.subject().as_str().to_string(),
         );
         self.calls.lock().unwrap().push(key.clone());
-        Ok(self.links.get(&key).cloned())
+        Ok(self.links.lock().unwrap().get(&key).cloned())
     }
 }
 
@@ -476,6 +551,15 @@ impl TokenEndpoint for CountingTokenEndpoint {
     ) -> Result<TokenResponse, AuthnError> {
         *self.calls.lock().unwrap() += 1;
         self.inner.exchange(provider, request).await
+    }
+
+    async fn refresh(
+        &self,
+        provider: &ProviderConfig,
+        refresh_token: &hodei_authn::SecretText,
+    ) -> Result<TokenResponse, AuthnError> {
+        *self.calls.lock().unwrap() += 1;
+        self.inner.refresh(provider, refresh_token).await
     }
 }
 
@@ -516,7 +600,7 @@ async fn harness_with_redirect(redirect_uri: &str) -> Harness {
     let mut links = HashMap::new();
     links.insert((idp.base.clone(), "user-42".to_string()), linked_alice());
     let resolver = Arc::new(SpyResolver {
-        links,
+        links: Mutex::new(links),
         calls: Mutex::new(Vec::new()),
     });
     let fetch_calls = Arc::new(Mutex::new(Vec::new()));
@@ -1323,4 +1407,71 @@ mod axum_browser {
             .unwrap();
         assert_eq!(bogus.status().as_u16(), 401);
     }
+}
+
+#[tokio::test]
+async fn refresh_login_rotates_reverifies_and_honours_link_withdrawal() {
+    let h = harness().await;
+    let client = hodei_authn::http_client(5).expect("http client");
+    let discovered = hodei_authn::fetch_discovery(&client, &h.idp.base)
+        .await
+        .expect("discovery");
+    assert_eq!(
+        discovered.end_session_endpoint.as_deref(),
+        Some(format!("{}/endsession", h.idp.base).as_str()),
+        "discovery carries the advertised logout endpoint"
+    );
+
+    let tokens = begin_drive_complete(&h).await.expect("login");
+    let first = tokens.refresh_token.clone().expect("refresh granted");
+    assert_eq!(tokens.expires_in, Some(3600));
+
+    let outcome = h
+        .flow
+        .refresh_login(&h.login_id, &first)
+        .await
+        .expect("refresh reverifies");
+    assert_eq!(
+        outcome.claims.subject().as_str(),
+        "hrn:hodei:iam::acme:User/alice"
+    );
+    let second = outcome
+        .tokens
+        .refresh_token
+        .clone()
+        .expect("rotation granted");
+    assert_ne!(second, first, "refresh token rotated");
+
+    // The presented (now rotated-away) token is dead at the provider.
+    let replay = h.flow.refresh_login(&h.login_id, &first).await;
+    assert!(
+        matches!(replay, Err(AuthnError::CodeExchangeFailed)),
+        "rotated-away token must be refused"
+    );
+
+    // Link withdrawal: the next refresh resolves nothing and fails
+    // closed — a refresh never resurrects an unlinked identity.
+    h.resolver
+        .links
+        .lock()
+        .unwrap()
+        .remove(&(h.idp.base.clone(), "user-42".to_string()));
+    let withdrawn = h.flow.refresh_login(&h.login_id, &second).await;
+    assert!(
+        matches!(withdrawn, Err(AuthnError::IdentityNotLinked)),
+        "withdrawn link must fail closed on refresh"
+    );
+}
+
+#[tokio::test]
+async fn refresh_without_a_fresh_id_token_is_rejected() {
+    let h = harness().await;
+    let tokens = begin_drive_complete(&h).await.expect("login");
+    let first = tokens.refresh_token.clone().expect("refresh granted");
+    h.idp.state.lock().unwrap().omit_id_token_on_refresh = true;
+    let outcome = h.flow.refresh_login(&h.login_id, &first).await;
+    assert!(
+        matches!(outcome, Err(AuthnError::CodeExchangeFailed)),
+        "a refresh response without identity proof cannot extend a login"
+    );
 }
