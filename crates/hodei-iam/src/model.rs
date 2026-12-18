@@ -144,6 +144,59 @@ pub struct RoleDefinitionView {
     pub active: bool,
 }
 
+/// Identifier of one OBO delegation grant (PROP-I-10). Minted
+/// opaque-random by the store (`del-{uuid}`), never sequential: a
+/// delegation id is a lookup key presented only together with the
+/// recorded actor's own verified credential, never a bare bearer
+/// accepted at an edge (see `delegation` module docs).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DelegationId(String);
+
+impl DelegationId {
+    pub fn new(value: impl Into<String>) -> Result<Self, AdminError> {
+        let value = value.into();
+        if value.is_empty()
+            || value.len() > 128
+            || !value.is_ascii()
+            || value.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(AdminError::InvalidInput(format!(
+                "invalid delegation id: {value}"
+            )));
+        }
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for DelegationId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Why an OBO delegation validation failed. Deliberately distinct
+/// from [`RoleSessionError`]: a delegation is not a role session
+/// (CTR-13/14 vs CTR-15), and conflating their failures would blur
+/// exactly the provenance audit exists to keep.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum DelegationError {
+    #[error("unknown delegation")]
+    Unknown,
+    #[error("delegation expired")]
+    Expired,
+    #[error("delegation revoked: {0}")]
+    Revoked(String),
+    #[error("delegation was not granted to this actor")]
+    WrongActor,
+    #[error("delegation does not cover this audience")]
+    WrongAudience,
+}
+
 /// Why a role-session validation failed. Distinct here so audit and
 /// tests can tell expiry from revocation causes; at the credential
 /// edge every variant answers the same authentication failure.
@@ -208,4 +261,10 @@ pub enum AdminError {
     RoleInactive(String),
     #[error("role session not found: {0}")]
     RoleSessionNotFound(String),
+    #[error("delegation not found: {0}")]
+    DelegationNotFound(String),
+    #[error("a delegated (on-behalf-of) context cannot administer: {0}")]
+    DelegatedContextCannotAdminister(String),
+    #[error("required capability is not available: {0}")]
+    CapabilityUnavailable(String),
 }

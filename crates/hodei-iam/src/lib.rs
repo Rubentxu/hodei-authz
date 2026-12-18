@@ -14,7 +14,10 @@
 //! gated assumption into bounded, revocable role sessions whose
 //! effective boundary is the intersection of the role ceiling with
 //! the requested boundary, validated under a declared freshness
-//! commitment.
+//! commitment. Delegation on behalf of a user (PROP-I-10) lives in
+//! [`delegation`]: a distinct, audience-bound grant conserving
+//! actor, subject and the subject's authentication evidence, whose
+//! delegated contexts can never administer (AC#4).
 //!
 //! The shipped [`InMemoryIamStore`] is process-local: physical
 //! durability across restarts belongs to a proprietary-store adapter
@@ -23,14 +26,17 @@
 //! remote `AuthorizationPort` adapter; this crate claims no real
 //! remote deployment.
 
+pub mod delegation;
 pub mod model;
 pub mod roles;
 pub mod service;
 pub mod store;
 
+pub use delegation::{DelegatedObo, MAX_DELEGATION_SECS, ValidatedDelegation};
 pub use model::{
-    AdminError, AssignmentTarget, AssignmentView, AuditEvent, AuditOutcome, IdempotencyKey,
-    IdentityStatus, IdentityView, RoleDefinitionView, RoleSessionError, RoleTrust, StoredMutation,
+    AdminError, AssignmentTarget, AssignmentView, AuditEvent, AuditOutcome, DelegationError,
+    DelegationId, IdempotencyKey, IdentityStatus, IdentityView, RoleDefinitionView,
+    RoleSessionError, RoleTrust, StoredMutation,
 };
 pub use roles::{
     AssumedRoleSession, MAX_ROLE_SESSION_SECS, RoleSessionAuthenticator, ValidatedRoleSession,
@@ -38,6 +44,6 @@ pub use roles::{
 };
 pub use service::{IamAdminService, IamLinkResolver, resolve_from_store};
 pub use store::{
-    ApplyRequest, AssignmentRecord, IamData, IamStore, IdentityRecord, InMemoryIamStore,
-    MutationClosure, RoleDefinitionRecord, RoleSessionRecord,
+    ApplyRequest, AssignmentRecord, DelegationRecord, IamData, IamStore, IdentityRecord,
+    InMemoryIamStore, MutationClosure, RoleDefinitionRecord, RoleSessionRecord,
 };

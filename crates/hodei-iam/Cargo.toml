@@ -1,6 +1,6 @@
 [package]
 name = "hodei-iam"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 authors = ["Ruben Dario Cabrera Garcia <rubentxu74@gmail.com>"]
 description = "Reusable IAM administration for Hodei: identities, issuer-subject links, groups, memberships and assignments that change real authorization decisions"
@@ -22,6 +22,10 @@ hodei-authz = { workspace = true, default-features = false }
 hodei-authn = { workspace = true, default-features = false }
 thiserror = { workspace = true }
 async-trait = { workspace = true }
+# Opaque credential ids (PROP-I-10): role-session and delegation ids
+# are random, never sequential, because an id alone must never be
+# guessable at a credential edge.
+uuid = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

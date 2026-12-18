@@ -106,6 +106,26 @@ impl IamAdminService {
         action: &str,
         resource: &ResourceRef,
     ) -> Result<(), AdminError> {
+        // Administration limitation (PROP-I-10, AC#4): a delegated
+        // context — one whose verified principal acts for another
+        // (`actor != subject`, as OBO delegation and role-session
+        // validation produce) — never administers, whatever the
+        // gate policy permits the subject. The delegated actor must
+        // not widen its grant, drop its boundary, assume a role,
+        // chain a further delegation or revoke the limits tying it;
+        // the attempt is refused and audited here, before the gate.
+        if let Some(actor) = context.principal().actor()
+            && actor != context.principal().subject()
+        {
+            self.store.record_refused(
+                &format!("Iam.{action}"),
+                context.principal().subject().clone(),
+                context.account().clone(),
+            );
+            return Err(AdminError::DelegatedContextCannotAdminister(
+                action.to_string(),
+            ));
+        }
         let action_id = ActionId::new("iam", action)
             .map_err(|error| AdminError::InvalidInput(error.to_string()))?;
         let request = AuthorizationRequest::new(context.clone(), action_id, resource.clone());
