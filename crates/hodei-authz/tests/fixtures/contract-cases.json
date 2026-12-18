@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "kind": "hodei-shared-contract-cases",
   "source": "hodei-security-contracts:contracts/shared/contract-cases.json",
-  "note": "Canonical shared contract collection (HSP-569). The same finite, reproducible cases feed the core, embedded, grpc (representative subset) and web-oidc profiles. Copies: crates/hodei-hrn/tests/fixtures/shared/contract-cases.json (synced by scripts/sync-shared-contracts.sh, checked by scripts/check-shared-contracts.sh) and hodei-authz crates/hodei-authz/tests/fixtures/contract-cases.json (manual cross-repo sync; the authz executor asserts schemaVersion, kind and this source). Declaring a case here is not execution: kind=transport-declared cases are NOT executed by any current harness.",
+  "note": "Canonical shared contract collection (HSP-569). The same finite, reproducible cases feed the core, embedded, grpc (representative subset) and web-oidc profiles. Copies: crates/hodei-hrn/tests/fixtures/shared/contract-cases.json (synced by scripts/sync-shared-contracts.sh, checked by scripts/check-shared-contracts.sh) and hodei-authz crates/hodei-authz/tests/fixtures/contract-cases.json (manual cross-repo sync; the authz executor pins its length, FNV-1a hash and case count). Declaring a case here is not execution: the three transport-declared failures run over a simulated AuthorizationTransport against RemoteAuthorizationPort (hodei-authz contract_cases, local+hvp); the real HVP/tonic transport stays NOT_RUN. decision/indeterminate-missing-principal-attr is blocked over grpc because RawDecision (HSP-568 published API) has no Indeterminate variant, so its EvaluationError cause cannot travel faithfully; RawDecision is not extended by HSP-569.",
   "clock": {
     "fixedNowEpochSecs": 1700000000,
     "note": "Executors must derive every time from this fixed instant plus per-case offsets. Wall-clock time, randomness and generated identifiers are forbidden in cases."
@@ -331,7 +331,7 @@
       "profiles": ["grpc"],
       "representative": true,
       "declared": "A remote decision value this build does not recognize (including UNSPECIFIED) maps to Indeterminate(UnrecognizedDecision) and never permits.",
-      "unlock": "HSP-568 remote adapter (effective.rs/remote.rs) merged to hodei-authz origin/main; then execute the grpc representative subset plus this transport-specific failure."
+      "unlock": "Executed over a simulated AuthorizationTransport returning RawDecision::Unknown(42) against RemoteAuthorizationPort (hodei-authz contract_cases --features hvp): Indeterminate(UnrecognizedDecision), never Permit. Residual unlock for full fidelity: repeat over the real HVP/tonic transport (NOT_RUN here)."
     },
     {
       "id": "transport/caller-subject-mismatch",
@@ -340,7 +340,7 @@
       "profiles": ["grpc"],
       "representative": true,
       "declared": "mTLS caller is authenticated but the subject evidence binds another account: the adapter must not invent or widen identity; access is denied at the boundary.",
-      "unlock": "HSP-568 remote adapter merged to origin/main plus an authn caller/subject fixture; then execute as a grpc-specific failure."
+      "unlock": "Executed over the simulated transport (hodei-authz contract_cases --features hvp): with_expected_callers admits only artifacts-api, so a foreign caller blocks as Indeterminate(MissingContext) while the admitted caller permits. Residual unlock: a real mTLS workload credential plus authn caller/subject fixture over the real HVP transport (NOT_RUN here); the simulation does not prove mTLS binding."
     },
     {
       "id": "transport/deadline-exceeded",
@@ -349,7 +349,7 @@
       "profiles": ["grpc"],
       "representative": true,
       "declared": "Remote deadline exceeded or own cancellation: technical failure distinguishable from a policy Deny, no access, and no silent fallback to a local or stale decision.",
-      "unlock": "HSP-568 remote adapter merged to origin/main with explicit deadline/cancellation handling; then execute with controlled time."
+      "unlock": "Executed over the simulated transport (hodei-authz contract_cases --features hvp): typed TransportError::DeadlineExceeded maps to Indeterminate(Other) with no access and no fallback. Residual unlock: real tonic deadline enforcement, cancellation and per-method retry over the real HVP transport with controlled time (NOT_RUN here)."
     }
   ]
 }
