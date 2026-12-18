@@ -11,7 +11,8 @@ DERIVE_VERSION := 0.1.0
 CORE_VERSION := 0.1.4
 AXUM_VERSION := 0.2.1
 INFRA_VERSION := 0.1.0
-CRATES := hodei-derive hodei-authz hodei-authz-postgres hodei-authz-redis hodei-authz-axum hodei-authz-sdk
+AUTHN_VERSION := 0.1.0
+CRATES := hodei-derive hodei-authz hodei-authz-postgres hodei-authz-redis hodei-authz-axum hodei-authz-sdk hodei-authn
 SCRIPTS_DIR := scripts
 
 help:
@@ -37,6 +38,7 @@ prepare-publish:
 	@sed -i 's/hodei-authz-postgres = { workspace = true, optional = true }/hodei-authz-postgres = { version = "$(INFRA_VERSION)", optional = true }/g' crates/hodei-authz-sdk/Cargo.toml
 	@sed -i 's/hodei-authz-redis = { workspace = true, optional = true }/hodei-authz-redis = { version = "$(INFRA_VERSION)", optional = true }/g' crates/hodei-authz-sdk/Cargo.toml
 	@sed -i 's/hodei-authz-axum = { workspace = true, optional = true }/hodei-authz-axum = { version = "$(AXUM_VERSION)", optional = true }/g' crates/hodei-authz-sdk/Cargo.toml
+	@sed -i 's/hodei-authz = { workspace = true, default-features = false }/hodei-authz = { version = "$(CORE_VERSION)", default-features = false }/g' crates/hodei-authn/Cargo.toml
 	@echo "✅ Crates preparados (backups en *.backup)"
 
 restore-workspace:
