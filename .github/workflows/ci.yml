@@ -28,8 +28,12 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy (no PostgreSQL/Redis)
         run: cargo clippy -p hodei-authz -p hodei-authz-axum --all-targets --no-deps -- -D warnings
+      - name: Clippy hodei-authn (all adapters)
+        run: cargo clippy -p hodei-authn --all-targets --no-deps --features http,axum -- -D warnings
       - name: Core and Axum tests
         run: cargo test -p hodei-authz -p hodei-authz-axum
+      - name: Authn tests (loopback fixture IdP)
+        run: cargo test -p hodei-authn --features http,axum
       - name: Published consumer (positive and negative)
         run: cargo run --manifest-path examples/published-consumer/Cargo.toml
       - name: Package the publishable core

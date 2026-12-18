@@ -1,0 +1,48 @@
+[package]
+name = "hodei-authn"
+version = "0.1.0"
+edition = "2024"
+authors = ["Ruben Dario Cabrera Garcia <rubentxu74@gmail.com>"]
+description = "Reusable human authentication (OIDC Code+PKCE) for Hodei: provider selection, verified issuer-subject linking and bounded JWKS rotation"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Rubentxu/hodei-authz"
+documentation = "https://docs.rs/hodei-authn"
+homepage = "https://github.com/Rubentxu/hodei-authz"
+keywords = ["authentication", "oidc", "oauth2", "pkce", "jwks"]
+categories = ["authentication", "web-programming"]
+readme = "README.md"
+
+[dependencies]
+# Core types only (no `local` Cedar engine, no `hvp` transport): an
+# authentication consumer must not be forced to link the decision
+# engine just to run a login flow.
+hodei-authz = { workspace = true, default-features = false }
+jsonwebtoken = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+async-trait = { workspace = true }
+uuid = { workspace = true }
+sha2 = { workspace = true }
+base64 = { workspace = true }
+tracing = { workspace = true }
+reqwest = { workspace = true, optional = true }
+axum = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+
+[features]
+default = []
+# HTTP adapters (discovery, token endpoint, JWKS fetch) over reqwest.
+# The browser login flow stays HTTP/OIDC; enabling this never adds a
+# gRPC login surface.
+http = ["dep:reqwest", "dep:tokio"]
+# Axum login/callback handlers for the embedded browser profile.
+# Independent of `http`: handlers talk to the TokenEndpoint port, so a
+# consumer may inject its own HTTP client adapter instead.
+axum = ["dep:axum", "dep:tokio"]
+
+[dev-dependencies]
+tokio = { workspace = true }
+reqwest = { workspace = true }
+axum = { workspace = true }
+tower = { workspace = true }
