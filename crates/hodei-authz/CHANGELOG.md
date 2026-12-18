@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.4 — autorizacion efectiva: garantias cableadas, permiso vinculado y adaptador remoto
+
+- Added `effective`: `EffectiveRevision` (written/published/effective in
+  lifecycle order), `Permit` bound to account, resource HRN/generation,
+  action and effective revision with `verify_at_use`, `GuaranteeContext`
+  from trusted sources only, `mandatory_failures` computing the failures
+  of the decision table per request, and `GuaranteedAuthorizer` applying
+  them around any synchronous authorizer (the wiring the table lacked).
+- Added `remote` (feature `hvp`): `AuthorizationTransport` seam and
+  `RemoteAuthorizationPort` enforcing the deadline with a timer, mapping
+  every transport failure and unrecognized decision value to a blocking
+  `Indeterminate`, applying the same mandatory guarantees as the local
+  adapter, and never falling back to a local or stale decision. The gRPC
+  client itself stays with the service SDKs.
+
 ## 0.1.3 — vocabulario unificado, garantias y configuracion versionada
 
 - Added `vocabulary`: `authority_for` data-authority table, `ExternalIdentity`
