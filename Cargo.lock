@@ -998,6 +998,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "hodei-iam"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "cedar-policy",
+ "hodei-authn",
+ "hodei-authz",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "home"
 version = "0.5.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"

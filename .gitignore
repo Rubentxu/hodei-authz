@@ -31,4 +31,5 @@ backup_*.sql
 *.dump
 .idea
 vcs.xml
-cedar_schema.json
+cedar_schema.jsontarget-hsp572/
+.tmp-hsp572/
