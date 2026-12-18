@@ -1,6 +1,7 @@
 //! Tests for core traits
 
 use async_trait::async_trait;
+#[cfg(feature = "local")]
 use cedar_policy::PolicySet;
 use hodei_authz::{CacheError, CacheInvalidation, PolicyStore, PolicyStoreError};
 
@@ -59,6 +60,7 @@ impl PolicyStore for MockPolicyStore {
         }
     }
 
+    #[cfg(feature = "local")]
     async fn load_all_policies(&self) -> Result<PolicySet, PolicyStoreError> {
         Ok(PolicySet::new())
     }

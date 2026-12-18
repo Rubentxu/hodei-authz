@@ -1,6 +1,7 @@
 //! Core traits for Hodei authorization framework
 
 use async_trait::async_trait;
+#[cfg(feature = "local")]
 use cedar_policy::PolicySet;
 use thiserror::Error;
 
@@ -46,7 +47,11 @@ pub trait PolicyStore: Send + Sync {
     /// Delete a policy by ID
     async fn delete_policy(&self, id: &str) -> Result<(), PolicyStoreError>;
 
-    /// Load all policies as a PolicySet
+    /// Load all policies as a Cedar `PolicySet`. Local-profile only: the
+    /// common contract (`create`/`get`/`list`/`update`/`delete` over
+    /// policy text) never exposes engine types, and a remote consumer
+    /// must compile without the Cedar engine altogether.
+    #[cfg(feature = "local")]
     async fn load_all_policies(&self) -> Result<PolicySet, PolicyStoreError>;
 }
 
@@ -122,6 +127,7 @@ mod tests {
             }
         }
 
+        #[cfg(feature = "local")]
         async fn load_all_policies(&self) -> Result<PolicySet, PolicyStoreError> {
             Ok(PolicySet::new())
         }

@@ -12,7 +12,7 @@ use std::fmt;
 use std::num::NonZeroU64;
 
 use hodei_hrn::Hrn;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 
 use crate::decision::IndeterminateReason;
 use crate::model::{ModelError, PrincipalId, ResourceRef};
@@ -365,7 +365,14 @@ pub enum FreshnessProfile {
 
 /// A declared freshness bound for one profile. Times are caller-supplied
 /// unix seconds so the core stays clock-free and tests can control time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Deserialization applies the same rule as the constructors: the
+/// authoritative profile carries no staleness margin, and every other
+/// profile requires a positive bound. A serialized shape that
+/// [`Self::bounded`] would reject is rejected here too, so persisted or
+/// received configuration cannot smuggle an unbounded or contradictory
+/// freshness policy past validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct FreshnessPolicy {
     profile: FreshnessProfile,
     max_age_secs: i64,
@@ -384,6 +391,23 @@ impl FreshnessPolicy {
     /// A named profile with an explicit positive bound.
     pub fn bounded(profile: FreshnessProfile, max_age_secs: i64) -> Result<Self, ModelError> {
         if profile == FreshnessProfile::AuthoritativeLocal || max_age_secs <= 0 {
+            return Err(ModelError::InvalidIdentifier("freshness bound"));
+        }
+        Ok(Self {
+            profile,
+            max_age_secs,
+        })
+    }
+
+    /// Build from parts already in hand (deserialization), applying the
+    /// profile rule: authoritative means exactly zero margin; any other
+    /// profile must declare a positive bound.
+    fn from_parts(profile: FreshnessProfile, max_age_secs: i64) -> Result<Self, ModelError> {
+        let valid = match profile {
+            FreshnessProfile::AuthoritativeLocal => max_age_secs == 0,
+            _ => max_age_secs > 0,
+        };
+        if !valid {
             return Err(ModelError::InvalidIdentifier("freshness bound"));
         }
         Ok(Self {
@@ -416,6 +440,19 @@ impl FreshnessPolicy {
         } else {
             Err(IndeterminateReason::StaleFacts)
         }
+    }
+}
+
+impl<'de> Deserialize<'de> for FreshnessPolicy {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            profile: FreshnessProfile,
+            max_age_secs: i64,
+        }
+
+        let raw = Raw::deserialize(deserializer)?;
+        Self::from_parts(raw.profile, raw.max_age_secs).map_err(de::Error::custom)
     }
 }
 

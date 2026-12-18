@@ -15,6 +15,18 @@
 - `PrincipalClaims`/`VerifiedPrincipal` carry external identity, actor and
   effective role; `VerifiedContext` carries the caller; `ResourceRef` records
   the resource generation. All additive over 0.1.2.
+- Deserialization of `SecurityConfig` and `FreshnessPolicy` now applies
+  the same validation as the constructors (`validate()` / profile bound
+  rule): unknown schema versions, forbidden freshness bounds and
+  contradictory axis combinations are rejected at the serde boundary.
+- Bounded profiles: feature `local` (default) adds in-process Cedar
+  evaluation; feature `hvp` declares the remote-service capability
+  without linking Cedar. `SecurityConfig::validate_for_startup`
+  rejects a binary compiled without the capability its profile
+  requires. The async application port `AuthorizationPort` and its
+  local adapter sit beside the synchronous `Authorizer`, whose
+  signature is unchanged; `PolicyStore::load_all_policies` (the only
+  method exposing a Cedar `PolicySet`) is local-only.
 
 
 ## 0.1.1 — typed authorization core

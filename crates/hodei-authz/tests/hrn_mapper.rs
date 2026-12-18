@@ -1,3 +1,4 @@
+#![cfg(feature = "local")]
 //! HRN -> Cedar identity and hierarchy tests.
 
 use std::collections::BTreeMap;

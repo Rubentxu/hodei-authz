@@ -3,10 +3,15 @@
 
 .PHONY: help prepare-publish restore-workspace publish-all dry-run
 
-VERSION := 0.1.0
-CORE_VERSION := 0.1.1
-AXUM_VERSION := 0.2.0
-CRATES := hodei-hrn hodei-derive hodei-authz hodei-authz-postgres hodei-authz-redis hodei-authz-axum hodei-authz-sdk
+# Real versions of the crates this repository publishes. hodei-hrn
+# (0.2.1) lives in hodei-security-contracts and is only pinned here;
+# it is not published from this Makefile.
+HRN_VERSION := 0.2.1
+DERIVE_VERSION := 0.1.0
+CORE_VERSION := 0.1.3
+AXUM_VERSION := 0.2.1
+INFRA_VERSION := 0.1.0
+CRATES := hodei-derive hodei-authz hodei-authz-postgres hodei-authz-redis hodei-authz-axum hodei-authz-sdk
 SCRIPTS_DIR := scripts
 
 help:
@@ -21,16 +26,16 @@ help:
 prepare-publish:
 	@echo "📦 Preparando crates para publicación..."
 	@find crates -name "Cargo.toml" -exec cp {} {}.backup \;
-	@sed -i 's/hodei-hrn = { workspace = true }/hodei-hrn = "$(VERSION)"/g' crates/hodei-authz/Cargo.toml
-	@sed -i 's/hodei-derive = { workspace = true }/hodei-derive = "$(VERSION)"/g' crates/hodei-authz/Cargo.toml
+	@sed -i 's/hodei-hrn = { workspace = true }/hodei-hrn = "$(HRN_VERSION)"/g' crates/hodei-authz/Cargo.toml
+	@sed -i 's/hodei-derive = { workspace = true }/hodei-derive = "$(DERIVE_VERSION)"/g' crates/hodei-authz/Cargo.toml
 	@sed -i 's/hodei-authz = { workspace = true }/hodei-authz = "$(CORE_VERSION)"/g' crates/hodei-authz-postgres/Cargo.toml
 	@sed -i 's/hodei-authz = { workspace = true }/hodei-authz = "$(CORE_VERSION)"/g' crates/hodei-authz-redis/Cargo.toml
 	@sed -i 's/hodei-authz = { workspace = true }/hodei-authz = "$(CORE_VERSION)"/g' crates/hodei-authz-axum/Cargo.toml
-	@sed -i 's/hodei-hrn = { workspace = true }/hodei-hrn = "$(VERSION)"/g' crates/hodei-authz-sdk/Cargo.toml
+	@sed -i 's/hodei-hrn = { workspace = true }/hodei-hrn = "$(HRN_VERSION)"/g' crates/hodei-authz-sdk/Cargo.toml
 	@sed -i 's/hodei-authz = { workspace = true }/hodei-authz = "$(CORE_VERSION)"/g' crates/hodei-authz-sdk/Cargo.toml
-	@sed -i 's/hodei-derive = { workspace = true }/hodei-derive = "$(VERSION)"/g' crates/hodei-authz-sdk/Cargo.toml
-	@sed -i 's/hodei-authz-postgres = { workspace = true, optional = true }/hodei-authz-postgres = { version = "$(VERSION)", optional = true }/g' crates/hodei-authz-sdk/Cargo.toml
-	@sed -i 's/hodei-authz-redis = { workspace = true, optional = true }/hodei-authz-redis = { version = "$(VERSION)", optional = true }/g' crates/hodei-authz-sdk/Cargo.toml
+	@sed -i 's/hodei-derive = { workspace = true }/hodei-derive = "$(DERIVE_VERSION)"/g' crates/hodei-authz-sdk/Cargo.toml
+	@sed -i 's/hodei-authz-postgres = { workspace = true, optional = true }/hodei-authz-postgres = { version = "$(INFRA_VERSION)", optional = true }/g' crates/hodei-authz-sdk/Cargo.toml
+	@sed -i 's/hodei-authz-redis = { workspace = true, optional = true }/hodei-authz-redis = { version = "$(INFRA_VERSION)", optional = true }/g' crates/hodei-authz-sdk/Cargo.toml
 	@sed -i 's/hodei-authz-axum = { workspace = true, optional = true }/hodei-authz-axum = { version = "$(AXUM_VERSION)", optional = true }/g' crates/hodei-authz-sdk/Cargo.toml
 	@echo "✅ Crates preparados (backups en *.backup)"
 

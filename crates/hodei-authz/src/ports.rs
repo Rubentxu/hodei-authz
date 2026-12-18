@@ -77,3 +77,40 @@ pub trait Authorizer: Send + Sync {
     #[must_use]
     fn decide(&self, request: &AuthorizationRequest) -> AuthorizationOutcome;
 }
+
+/// Application-level authorization port.
+///
+/// Use cases depend on this async port, never on how the decision is
+/// produced: the local adapter delegates to the synchronous
+/// [`Authorizer`] in process, and a remote adapter (the `hvp` feature's
+/// gRPC client seam) asks the service. The outcome type is the common
+/// contract in both modes — transport failures are represented by the
+/// adapter as `Indeterminate`, never as a transport error type and
+/// never as a silent fallback to a local or stale decision.
+#[async_trait]
+pub trait AuthorizationPort: Send + Sync {
+    async fn decide(&self, request: &AuthorizationRequest) -> AuthorizationOutcome;
+}
+
+/// In-process [`AuthorizationPort`] over a synchronous [`Authorizer`].
+/// No IO happens here: the request already carries everything the
+/// decision needs, exactly as with [`Authorizer::decide`].
+#[cfg(feature = "local")]
+pub struct LocalAuthorizationPort<'a> {
+    authorizer: &'a dyn Authorizer,
+}
+
+#[cfg(feature = "local")]
+impl<'a> LocalAuthorizationPort<'a> {
+    pub fn new(authorizer: &'a dyn Authorizer) -> Self {
+        Self { authorizer }
+    }
+}
+
+#[cfg(feature = "local")]
+#[async_trait]
+impl AuthorizationPort for LocalAuthorizationPort<'_> {
+    async fn decide(&self, request: &AuthorizationRequest) -> AuthorizationOutcome {
+        self.authorizer.decide(request)
+    }
+}
