@@ -20,7 +20,10 @@ use std::sync::Arc;
 use hodei_hrn::Hrn;
 use thiserror::Error;
 
-use crate::decision::{AuthorizationOutcome, IndeterminateReason, apply_mandatory_guarantees};
+use crate::decision::{
+    AuthorizationOutcome, IndeterminateReason, MandatoryGuarantee, apply_mandatory_guarantees,
+};
+use crate::explain::DecisionId;
 use crate::model::{AccountId, ActionId, AuthorizationRequest, ResourceRef};
 use crate::ports::Authorizer;
 use crate::vocabulary::{
@@ -112,6 +115,7 @@ pub struct Permit {
     generation: Option<ResourceGeneration>,
     action: ActionId,
     revision: EffectiveRevision,
+    decision_id: Option<DecisionId>,
 }
 
 impl Permit {
@@ -130,6 +134,7 @@ impl Permit {
             generation: resource.generation(),
             action,
             revision,
+            decision_id: None,
         }
     }
 
@@ -151,6 +156,22 @@ impl Permit {
 
     pub fn revision(&self) -> EffectiveRevision {
         self.revision
+    }
+
+    /// Bind this permit to the decision that issued it. The business
+    /// result confirmed later references the same decision id under its
+    /// own event id; the permit alone never proves the result happened
+    /// (PROP-I-12, CTR-18).
+    #[must_use]
+    pub fn with_decision_id(mut self, decision_id: DecisionId) -> Self {
+        self.decision_id = Some(decision_id);
+        self
+    }
+
+    /// The decision that issued this permit, when composition bound one.
+    #[must_use]
+    pub fn decision_id(&self) -> Option<&DecisionId> {
+        self.decision_id.as_ref()
     }
 
     /// Re-verify the binding at the moment of acting.
@@ -270,6 +291,125 @@ impl GuaranteeContext {
         self.revoked = revoked;
         self
     }
+
+    /// The bindings decisions are tied to, when the profile binds them.
+    #[must_use]
+    pub fn binding(&self) -> Option<&PolicyBinding> {
+        self.binding.as_ref()
+    }
+
+    /// The effective revision decisions are evaluated at, when bound.
+    #[must_use]
+    pub fn effective_revision(&self) -> Option<EffectiveRevision> {
+        self.effective_revision
+    }
+
+    /// The freshness bound of the configured profile.
+    #[must_use]
+    pub fn freshness(&self) -> FreshnessPolicy {
+        self.freshness
+    }
+
+    /// Whether any session or grant behind the request is revoked.
+    #[must_use]
+    pub fn is_revoked(&self) -> bool {
+        self.revoked
+    }
+
+    /// When the facts behind the request were issued (unix seconds).
+    #[must_use]
+    pub fn facts_at_secs(&self) -> i64 {
+        self.facts_at_secs
+    }
+
+    /// The decision instant (unix seconds).
+    #[must_use]
+    pub fn now_secs(&self) -> i64 {
+        self.now_secs
+    }
+}
+
+/// Compute the mandatory-guarantee failures for one request, each
+/// labelled with the guarantee that failed.
+///
+/// The verified identity guarantee needs no computation here: a request
+/// already carries a `VerifiedContext`, constructible only through
+/// `verify_principal`. The workload-caller admission check is labelled
+/// [`MandatoryGuarantee::VerifiedIdentity`]: an absent or foreign caller
+/// is an identity-context failure (`MissingContext`), reported under
+/// the identity guarantee so explanations keep one row per guarantee.
+/// Every other guarantee is checked against [`GuaranteeContext`]; order
+/// is contract order and the first failure dominates, matching
+/// [`apply_mandatory_guarantees`].
+#[must_use]
+pub fn mandatory_failures_labeled(
+    request: &AuthorizationRequest,
+    guarantees: &GuaranteeContext,
+) -> Vec<(MandatoryGuarantee, IndeterminateReason)> {
+    let mut failures = Vec::new();
+
+    // Caller: identified by its own workload credential, never chosen by
+    // the invoking client. When the profile admits named callers, an
+    // absent or foreign caller blocks before any policy is consulted.
+    if !guarantees.expected_callers.is_empty() {
+        let caller_ok = request
+            .context()
+            .caller()
+            .is_some_and(|caller| guarantees.expected_callers.contains(caller));
+        if !caller_ok {
+            failures.push((
+                MandatoryGuarantee::VerifiedIdentity,
+                IndeterminateReason::MissingContext,
+            ));
+        }
+    }
+
+    // Account scope: principal and resource must share an account. The
+    // resource owner derives the resource account from the HRN; the
+    // principal account came through verified claims.
+    if !request.is_same_account() {
+        failures.push((
+            MandatoryGuarantee::AccountScope,
+            IndeterminateReason::Other("account scope mismatch".to_string()),
+        ));
+    }
+
+    // Resource generation and policy revision, from the policies-owned
+    // binding: a retired binding, a recreated resource generation or a
+    // superseded effective revision never authorize.
+    if let Some(binding) = &guarantees.binding {
+        if !binding.applies_to_resource(request.resource()) {
+            failures.push((
+                MandatoryGuarantee::ResourceGeneration,
+                IndeterminateReason::Other(
+                    "policy binding does not apply to this resource generation".to_string(),
+                ),
+            ));
+        }
+        if let Some(revision) = guarantees.effective_revision
+            && revision.effective() != binding.policy_revision()
+        {
+            failures.push((
+                MandatoryGuarantee::PolicyRevision,
+                IndeterminateReason::Other(
+                    "effective policy revision is not the bound revision".to_string(),
+                ),
+            ));
+        }
+    }
+
+    // Freshness and revocation, from the profile bound and IAM state.
+    if let Err(reason) = guarantees
+        .freshness
+        .check(guarantees.facts_at_secs, guarantees.now_secs)
+    {
+        failures.push((MandatoryGuarantee::Freshness, reason));
+    }
+    if guarantees.revoked {
+        failures.push((MandatoryGuarantee::NotRevoked, IndeterminateReason::Revoked));
+    }
+
+    failures
 }
 
 /// Compute the mandatory-guarantee failures for one request.
@@ -284,60 +424,10 @@ pub fn mandatory_failures(
     request: &AuthorizationRequest,
     guarantees: &GuaranteeContext,
 ) -> Vec<IndeterminateReason> {
-    let mut failures = Vec::new();
-
-    // Caller: identified by its own workload credential, never chosen by
-    // the invoking client. When the profile admits named callers, an
-    // absent or foreign caller blocks before any policy is consulted.
-    if !guarantees.expected_callers.is_empty() {
-        let caller_ok = request
-            .context()
-            .caller()
-            .is_some_and(|caller| guarantees.expected_callers.contains(caller));
-        if !caller_ok {
-            failures.push(IndeterminateReason::MissingContext);
-        }
-    }
-
-    // Account scope: principal and resource must share an account. The
-    // resource owner derives the resource account from the HRN; the
-    // principal account came through verified claims.
-    if !request.is_same_account() {
-        failures.push(IndeterminateReason::Other(
-            "account scope mismatch".to_string(),
-        ));
-    }
-
-    // Resource generation and policy revision, from the policies-owned
-    // binding: a retired binding, a recreated resource generation or a
-    // superseded effective revision never authorize.
-    if let Some(binding) = &guarantees.binding {
-        if !binding.applies_to_resource(request.resource()) {
-            failures.push(IndeterminateReason::Other(
-                "policy binding does not apply to this resource generation".to_string(),
-            ));
-        }
-        if let Some(revision) = guarantees.effective_revision
-            && revision.effective() != binding.policy_revision()
-        {
-            failures.push(IndeterminateReason::Other(
-                "effective policy revision is not the bound revision".to_string(),
-            ));
-        }
-    }
-
-    // Freshness and revocation, from the profile bound and IAM state.
-    if let Err(reason) = guarantees
-        .freshness
-        .check(guarantees.facts_at_secs, guarantees.now_secs)
-    {
-        failures.push(reason);
-    }
-    if guarantees.revoked {
-        failures.push(IndeterminateReason::Revoked);
-    }
-
-    failures
+    mandatory_failures_labeled(request, guarantees)
+        .into_iter()
+        .map(|(_, reason)| reason)
+        .collect()
 }
 
 /// Synchronous [`Authorizer`] wrapper that applies the mandatory

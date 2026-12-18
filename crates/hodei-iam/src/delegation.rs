@@ -285,7 +285,7 @@ impl IamAdminService {
             "delegation",
             &format!("{}__{}", subject_path(&subject), subject_path(&actor)),
         )?;
-        self.authorize(context, "DelegateObo", &resource).await?;
+        let decision_id = self.authorize(context, "DelegateObo", &resource).await?;
         let grantor = subject.clone();
         let stored = self.apply_store(
             key,
@@ -294,6 +294,7 @@ impl IamAdminService {
             "Iam.DelegateObo",
             grantor.clone(),
             account.clone(),
+            Some(decision_id),
             move |data: &mut IamData| {
                 let (groups_now, attributes_now) =
                     check_parties_active(data, &account, &subject, &actor)?;
@@ -369,7 +370,8 @@ impl IamAdminService {
                 subject_path(&record.actor)
             ),
         )?;
-        self.authorize(context, "RevokeDelegation", &resource)
+        let decision_id = self
+            .authorize(context, "RevokeDelegation", &resource)
             .await?;
         let id = id.clone();
         self.apply_store(
@@ -379,6 +381,7 @@ impl IamAdminService {
             "Iam.RevokeDelegation",
             context.principal().subject().clone(),
             context.account().clone(),
+            Some(decision_id),
             move |data: &mut IamData| {
                 let record = data
                     .delegations

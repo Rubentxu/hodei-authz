@@ -8,7 +8,7 @@
 # it is not published from this Makefile.
 HRN_VERSION := 0.2.1
 DERIVE_VERSION := 0.1.0
-CORE_VERSION := 0.1.5
+CORE_VERSION := 0.1.6
 AXUM_VERSION := 0.2.1
 INFRA_VERSION := 0.1.0
 AUTHN_VERSION := 0.2.0

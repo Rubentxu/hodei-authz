@@ -1,6 +1,6 @@
 [package]
 name = "hodei-iam"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 authors = ["Ruben Dario Cabrera Garcia <rubentxu74@gmail.com>"]
 description = "Reusable IAM administration for Hodei: identities, issuer-subject links, groups, memberships and assignments that change real authorization decisions"
