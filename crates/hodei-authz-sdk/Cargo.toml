@@ -40,8 +40,3 @@ postgres = ["dep:sqlx", "hodei-authz-postgres"]
 redis = ["hodei-authz-redis"]
 axum = ["hodei-authz-axum"]
 full = ["postgres", "redis", "axum"]
-# Bounded-profile passthrough to hodei-authz: `local` is already the
-# core crate's default; `hvp` declares the remote-service capability
-# so startup validation can tell both modes apart.
-local = ["hodei-authz/local"]
-hvp = ["hodei-authz/hvp"]
