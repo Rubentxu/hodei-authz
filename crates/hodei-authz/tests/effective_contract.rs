@@ -88,7 +88,6 @@ fn guarantees_at(now_secs: i64) -> GuaranteeContext {
 #[cfg(feature = "local")]
 fn cedar_authorizer(policy: &str) -> Arc<GuaranteedAuthorizer<hodei_authz::CedarAuthorizer>> {
     use cedar_policy::Entities;
-    use hodei_authz::Authorizer;
     use hodei_authz::CedarAuthorizer;
     use hodei_authz::HrnCedarMapper;
 

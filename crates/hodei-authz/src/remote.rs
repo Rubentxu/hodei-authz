@@ -90,10 +90,15 @@ pub trait AuthorizationTransport: Send + Sync {
 /// identical outcomes in both modes, and the mandatory guarantees computed
 /// from trusted facts apply after the remote answer, so a remote `Permit`
 /// over stale or revoked facts still blocks.
+/// Shared provider of per-request guarantee contexts.
+pub type GuaranteeProvider = Arc<
+    dyn Fn(&AuthorizationRequest) -> GuaranteeContext + Send + Sync,
+>;
+
 pub struct RemoteAuthorizationPort<T> {
     transport: Arc<T>,
     deadline: Duration,
-    guarantees: Option<Arc<dyn Fn(&AuthorizationRequest) -> GuaranteeContext + Send + Sync>>,
+    guarantees: Option<GuaranteeProvider>,
 }
 
 impl<T: AuthorizationTransport> RemoteAuthorizationPort<T> {
