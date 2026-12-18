@@ -339,9 +339,13 @@ impl IamAdminService {
         )
     }
 
-    /// Suspend an identity: it stops resolving immediately, so its
-    /// next gate decision and its next session validation both see
-    /// no linked principal.
+    /// Suspend an identity: it stops resolving immediately in
+    /// contexts resolved through IAM (login/session resolution and
+    /// test resolvers), so its next gate decision and session
+    /// validation there see no linked principal. The production
+    /// JWT bearer principal reads no groups or links, so suspension
+    /// changes no bearer decision until reissue or IAM resolution
+    /// (fail-closed).
     pub async fn suspend_identity(
         &self,
         context: &VerifiedContext,
@@ -486,8 +490,11 @@ impl IamAdminService {
             .await
     }
 
-    /// Remove a membership, withdrawing the group from every
-    /// subsequent resolution and decision.
+    /// Remove a membership, withdrawing the group from subsequent
+    /// IAM-resolved contexts (login/session resolution and test
+    /// resolvers). The production JWT bearer principal carries no
+    /// IAM groups, so removal changes no bearer decision until
+    /// reissue or IAM resolution (fail-closed).
     pub async fn remove_membership(
         &self,
         context: &VerifiedContext,
