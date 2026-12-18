@@ -26,7 +26,7 @@ hodei-authz-postgres = { version = "0.1.0", path = "crates/hodei-authz-postgres"
 hodei-authz-redis = { version = "0.1.0", path = "crates/hodei-authz-redis" }
 hodei-authz-axum = { version = "0.2.1", path = "crates/hodei-authz-axum" }
 hodei-authz-sdk = { version = "0.1.0", path = "crates/hodei-authz-sdk" }
-hodei-authn = { version = "0.1.0", path = "crates/hodei-authn" }
+hodei-authn = { version = "0.2.0", path = "crates/hodei-authn" }
 
 # External dependencies (using existing versions)
 axum = { version = "0.8.6", features = ["macros"] }

@@ -60,6 +60,14 @@ pub struct TokenResponse {
     /// caller can hand it to its session issuer and drop it; this
     /// crate never treats it as the human-login proof.
     pub access_token: Option<SecretText>,
+    /// Refresh token, when the provider granted one (`offline_access`
+    /// or equivalent). Held only by the session layer, rotated on use,
+    /// never returned in a verified principal or HTTP response body.
+    pub refresh_token: Option<SecretText>,
+    /// Provider-declared access-token lifetime, when present. The
+    /// session layer derives its refresh due instant from it; absent
+    /// means "refresh before the idle deadline", never "never expires".
+    pub expires_in: Option<u64>,
 }
 
 /// Token-endpoint port (OIDC token exchange over HTTP).
@@ -70,6 +78,23 @@ pub trait TokenEndpoint: Send + Sync {
         provider: &ProviderConfig,
         request: &TokenExchangeRequest,
     ) -> Result<TokenResponse, AuthnError>;
+
+    /// Exchange a refresh token for fresh tokens (refresh grant).
+    /// The default implementation declares the capability absent:
+    /// sessions then simply expire at their idle/absolute bounds
+    /// instead of refreshing. Implementations that support it return
+    /// a fresh `id_token` (this crate requires one to extend a login
+    /// session: a refresh response without identity proof proves
+    /// nothing about who is still at the browser).
+    async fn refresh(
+        &self,
+        _provider: &ProviderConfig,
+        _refresh_token: &SecretText,
+    ) -> Result<TokenResponse, AuthnError> {
+        Err(AuthnError::MissingCapability(
+            "token endpoint does not support refresh",
+        ))
+    }
 }
 
 /// JWKS fetch port for remote providers. Implementations fetch the
