@@ -1,0 +1,31 @@
+[package]
+name = "hodei-iam"
+version = "0.1.0"
+edition = "2024"
+authors = ["Ruben Dario Cabrera Garcia <rubentxu74@gmail.com>"]
+description = "Reusable IAM administration for Hodei: identities, issuer-subject links, groups, memberships and assignments that change real authorization decisions"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Rubentxu/hodei-authz"
+documentation = "https://docs.rs/hodei-iam"
+homepage = "https://github.com/Rubentxu/hodei-authz"
+keywords = ["iam", "identity", "authorization", "membership", "hodei"]
+categories = ["authentication", "web-programming"]
+readme = "README.md"
+
+[dependencies]
+# Contract types and the authorization port only: IAM administration
+# never embeds the Cedar engine and never talks to a transport. The
+# admin's authority is decided through `AuthorizationPort`, so the same
+# service works embedded (local adapter) or remote (simulated/real
+# transport behind the same port).
+hodei-authz = { workspace = true, default-features = false }
+hodei-authn = { workspace = true, default-features = false }
+thiserror = { workspace = true }
+async-trait = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+cedar-policy = { workspace = true }
+# Tests exercise the real embedded gate (Cedar) and the remote adapter
+# shape (simulated transport) behind the same port.
+hodei-authz = { workspace = true, features = ["local", "hvp"] }

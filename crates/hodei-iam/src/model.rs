@@ -1,0 +1,152 @@
+//! IAM domain types: identities, links, groups, memberships and
+//! assignments, plus the mutation ledger shapes (idempotency key,
+//! stored result, audit event) every administration carries.
+
+use std::fmt;
+
+use hodei_authz::{AccountId, Attributes, GroupId, PrincipalId};
+use thiserror::Error;
+
+/// Idempotency key of a retriable administration mutation. The
+/// service binds it to the acting principal, the account and the
+/// payload fingerprint, so a key cannot be replayed by another
+/// caller or for another change.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct IdempotencyKey(String);
+
+impl IdempotencyKey {
+    pub fn new(value: impl Into<String>) -> Result<Self, AdminError> {
+        let value = value.into();
+        if value.is_empty() || value.len() > 256 {
+            return Err(AdminError::InvalidKey);
+        }
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for IdempotencyKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Lifecycle of an IAM identity. Only `Active` identities resolve
+/// through a link; `Invited` identities exist before their first
+/// link and `Suspended` identities resolve to nothing (which is also
+/// what invalidates their login sessions on the next validation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum IdentityStatus {
+    Invited,
+    Active,
+    Suspended,
+}
+
+/// Read view of one identity as IAM holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityView {
+    pub subject: PrincipalId,
+    pub account: AccountId,
+    pub status: IdentityStatus,
+    pub attributes: Attributes,
+}
+
+/// Whom a policy assignment attaches a policy document to. The
+/// document itself stays with `hodei-policies`; IAM owns only this
+/// attachment (CTR-07).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum AssignmentTarget {
+    Principal(PrincipalId),
+    Group(GroupId),
+}
+
+impl AssignmentTarget {
+    pub fn storage_key(&self) -> String {
+        match self {
+            AssignmentTarget::Principal(subject) => format!("principal:{subject}"),
+            AssignmentTarget::Group(group) => format!("group:{}", group.as_str()),
+        }
+    }
+}
+
+/// Read view of one assignment: a policy document id attached to a
+/// principal or a group in an account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssignmentView {
+    pub account: AccountId,
+    pub target: AssignmentTarget,
+    pub policy_id: String,
+}
+
+/// Result of one applied mutation, returned again verbatim when its
+/// idempotency key is replayed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredMutation {
+    pub key: IdempotencyKey,
+    pub result_revision: u64,
+    pub result: String,
+}
+
+/// How one audit event ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AuditOutcome {
+    Applied,
+    Refused,
+}
+
+/// One audit record. Applied mutations append theirs under the same
+/// lock as the change (in-process atomicity); refused attempts (gate
+/// did not permit) append theirs without a revision change, so the
+/// trail distinguishes "never allowed" from "allowed once".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditEvent {
+    pub sequence: u64,
+    pub key: Option<IdempotencyKey>,
+    pub event: String,
+    pub actor: Option<PrincipalId>,
+    pub account: Option<AccountId>,
+    pub result_revision: u64,
+    pub outcome: AuditOutcome,
+}
+
+/// Why an administration operation was refused without side effects.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum AdminError {
+    #[error("idempotency key is empty or too long")]
+    InvalidKey,
+    #[error("expected revision {expected} but IAM is at {current}")]
+    RevisionConflict { expected: u64, current: u64 },
+    #[error("idempotency key was already used with a different payload")]
+    KeyReuseWithDifferentPayload,
+    #[error("the authorization gate did not permit this administration ({action} on {resource})")]
+    NotAuthorized { action: String, resource: String },
+    #[error("target belongs to another account than the administrator's")]
+    WrongAccount,
+    #[error("invalid identity subject: {0}")]
+    InvalidSubject(String),
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+    #[error("identity not found: {0}")]
+    IdentityNotFound(String),
+    #[error("identity already exists: {0}")]
+    IdentityAlreadyExists(String),
+    #[error("group not found: {0}")]
+    GroupNotFound(String),
+    #[error("group already exists: {0}")]
+    GroupAlreadyExists(String),
+    #[error("membership not found: {group} for {subject}")]
+    MembershipNotFound { group: String, subject: String },
+    #[error("assignment not found: policy {policy_id} for {target}")]
+    AssignmentNotFound { policy_id: String, target: String },
+    #[error("invalid identity state: {0}")]
+    InvalidState(String),
+    #[error("the bootstrap administrator already exists")]
+    AlreadyBootstrapped,
+}
