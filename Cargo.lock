@@ -902,7 +902,7 @@ dependencies = [
 
 [[package]]
 name = "hodei-authz"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "cedar-policy",
@@ -999,7 +999,7 @@ dependencies = [
 
 [[package]]
 name = "hodei-iam"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "cedar-policy",

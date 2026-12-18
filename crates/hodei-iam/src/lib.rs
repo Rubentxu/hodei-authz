@@ -44,6 +44,7 @@ pub use roles::{
 };
 pub use service::{IamAdminService, IamLinkResolver, resolve_from_store};
 pub use store::{
-    ApplyRequest, AssignmentRecord, DelegationRecord, IamData, IamStore, IdentityRecord,
-    InMemoryIamStore, MutationClosure, RoleDefinitionRecord, RoleSessionRecord,
+    ApplyRequest, AssignmentRecord, CurrentRevocations, DelegationRecord, IamData, IamSnapshot,
+    IamStore, IdentityRecord, InMemoryIamStore, MutationClosure, RestorationReport,
+    RoleDefinitionRecord, RoleSessionRecord, apply_current_revocations,
 };

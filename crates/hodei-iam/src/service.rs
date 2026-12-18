@@ -12,18 +12,19 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use hodei_authn::{AuthnError, IdentityLinkResolver, LinkedIdentity};
 use hodei_authz::hodei_hrn::Hrn;
 use hodei_authz::{
-    AccountId, ActionId, Attributes, AuthorizationPort, AuthorizationRequest, ExternalIdentity,
-    GroupId, PrincipalId, ResourceRef, VerifiedContext,
+    AccountId, ActionId, Attributes, AuthorizationPort, AuthorizationRequest, DecisionId,
+    ExternalIdentity, GroupId, PrincipalId, ResourceRef, VerifiedContext,
 };
 
 use crate::model::{
-    AdminError, AssignmentTarget, AssignmentView, IdempotencyKey, IdentityStatus, IdentityView,
-    StoredMutation,
+    AdminError, AssignmentTarget, AssignmentView, AuditEvent, IdempotencyKey, IdentityStatus,
+    IdentityView, StoredMutation,
 };
 use crate::store::{AssignmentRecord, IamData, IamStore, InMemoryIamStore};
 
@@ -33,11 +34,34 @@ use crate::store::{AssignmentRecord, IamData, IamStore, InMemoryIamStore};
 pub struct IamAdminService {
     pub(crate) store: Arc<dyn IamStore>,
     pub(crate) gate: Arc<dyn AuthorizationPort>,
+    /// Process-local decision-id mint for gate-checked administration
+    /// (HSP-577). Ids are unique per service instance and never reused;
+    /// a deployment that needs globally unique decision ids supplies
+    /// its own composition instead — the link semantics (decision id
+    /// recorded beside the event id, consultable afterwards) are the
+    /// same either way.
+    decision_seq: AtomicU64,
 }
 
 impl IamAdminService {
     pub fn new(store: Arc<dyn IamStore>, gate: Arc<dyn AuthorizationPort>) -> Self {
-        Self { store, gate }
+        Self {
+            store,
+            gate,
+            decision_seq: AtomicU64::new(1),
+        }
+    }
+
+    /// Mint the decision id for one gate-checked administration attempt.
+    /// Minting happens before the gate answers so refusals link to
+    /// their decision exactly like applied mutations do.
+    fn mint_decision_id(&self) -> DecisionId {
+        let sequence = self.decision_seq.fetch_add(1, Ordering::SeqCst);
+        // The counter only grows and the prefix is fixed, so this
+        // cannot fail validation; fall back to the bare counter rather
+        // than panicking the administration path.
+        DecisionId::new(format!("iam-decision-{sequence}"))
+            .unwrap_or_else(|_| DecisionId::new(sequence.to_string()).expect("digits are valid"))
     }
 
     /// Service over the shipped in-memory store.
@@ -53,8 +77,53 @@ impl IamAdminService {
         self.store.revision()
     }
 
+    /// The raw in-process trail. Trusted composition/diagnostics
+    /// accessor (same trust level as [`Self::store`]): it answers
+    /// without asking the gate because the caller already holds the
+    /// service inside the trust boundary. Anything reachable from a
+    /// request path must use [`Self::query_audit`] instead (HSP-577,
+    /// AC#6).
     pub fn audit_trail(&self) -> Vec<crate::model::AuditEvent> {
         self.store.audit_trail()
+    }
+
+    /// Gate-checked audit query for the caller's own account
+    /// (`iam/QueryAudit` on the account audit resource). A delegated
+    /// context is refused inside `authorize` like every other
+    /// administration; a refused query appends its own refused audit
+    /// event linked to its decision. Events of other accounts are
+    /// never returned, and their absence is indistinguishable from
+    /// "nothing recorded".
+    pub async fn query_audit(
+        &self,
+        context: &VerifiedContext,
+    ) -> Result<Vec<AuditEvent>, AdminError> {
+        let resource = iam_resource(context.account(), "audit", context.account().as_str())?;
+        let _decision_id = self.authorize(context, "QueryAudit", &resource).await?;
+        Ok(self
+            .store
+            .audit_trail()
+            .into_iter()
+            .filter(|event| event.account.as_ref() == Some(context.account()))
+            .collect())
+    }
+
+    /// Gate-checked lookup of the audit event that followed one
+    /// decision, for the caller's own account. This is the consultable
+    /// end of the decision-to-result link (PROP-I-12): the decision id
+    /// finds its confirmation event without the two ids ever being
+    /// conflated.
+    pub async fn audit_event_for_decision(
+        &self,
+        context: &VerifiedContext,
+        decision_id: &DecisionId,
+    ) -> Result<Option<AuditEvent>, AdminError> {
+        let resource = iam_resource(context.account(), "audit", context.account().as_str())?;
+        let _query_decision_id = self.authorize(context, "QueryAudit", &resource).await?;
+        Ok(self
+            .store
+            .audit_event_for_decision(decision_id)
+            .filter(|event| event.account.as_ref() == Some(context.account())))
     }
 
     pub fn identity(&self, subject: &PrincipalId) -> Option<IdentityView> {
@@ -105,7 +174,8 @@ impl IamAdminService {
         context: &VerifiedContext,
         action: &str,
         resource: &ResourceRef,
-    ) -> Result<(), AdminError> {
+    ) -> Result<DecisionId, AdminError> {
+        let decision_id = self.mint_decision_id();
         // Administration limitation (PROP-I-10, AC#4): a delegated
         // context — one whose verified principal acts for another
         // (`actor != subject`, as OBO delegation and role-session
@@ -121,6 +191,7 @@ impl IamAdminService {
                 &format!("Iam.{action}"),
                 context.principal().subject().clone(),
                 context.account().clone(),
+                Some(decision_id),
             );
             return Err(AdminError::DelegatedContextCannotAdminister(
                 action.to_string(),
@@ -131,12 +202,13 @@ impl IamAdminService {
         let request = AuthorizationRequest::new(context.clone(), action_id, resource.clone());
         let outcome = self.gate.decide(&request).await;
         if outcome.allows_access() {
-            Ok(())
+            Ok(decision_id)
         } else {
             self.store.record_refused(
                 &format!("Iam.{action}"),
                 context.principal().subject().clone(),
                 context.account().clone(),
+                Some(decision_id),
             );
             Err(AdminError::NotAuthorized {
                 action: format!("iam/{action}"),
@@ -154,6 +226,7 @@ impl IamAdminService {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_store(
         &self,
         key: IdempotencyKey,
@@ -162,6 +235,7 @@ impl IamAdminService {
         audit_event: &str,
         actor: PrincipalId,
         account: AccountId,
+        decision_id: Option<DecisionId>,
         mutate: impl FnOnce(&mut IamData) -> Result<String, AdminError> + Send + 'static,
     ) -> Result<StoredMutation, AdminError> {
         self.store.apply_boxed(
@@ -172,6 +246,7 @@ impl IamAdminService {
                 audit_event,
                 actor,
                 account,
+                decision_id,
             },
             Box::new(mutate),
         )
@@ -216,6 +291,7 @@ impl IamAdminService {
             "BootstrapAdmin",
             subject.clone(),
             account.clone(),
+            None,
             move |data: &mut IamData| {
                 if data.bootstrapped {
                     return Err(AdminError::AlreadyBootstrapped);
@@ -274,7 +350,7 @@ impl IamAdminService {
             ));
         }
         let resource = iam_resource(context.account(), "User", subject_path(&subject))?;
-        self.authorize(context, "CreateIdentity", &resource).await?;
+        let decision_id = self.authorize(context, "CreateIdentity", &resource).await?;
         let account = context.account().clone();
         self.apply_store(
             key,
@@ -283,6 +359,7 @@ impl IamAdminService {
             "Iam.CreateIdentity",
             context.principal().subject().clone(),
             account.clone(),
+            Some(decision_id),
             move |data: &mut IamData| {
                 if data.identities.contains_key(&subject) {
                     return Err(AdminError::IdentityAlreadyExists(subject.to_string()));
@@ -328,7 +405,7 @@ impl IamAdminService {
             .map_err(|error| AdminError::InvalidInput(error.to_string()))?;
         validate_subject_account(&subject, context.account())?;
         let resource = iam_resource(context.account(), "User", subject_path(&subject))?;
-        self.authorize(context, "LinkIdentity", &resource).await?;
+        let decision_id = self.authorize(context, "LinkIdentity", &resource).await?;
         let link = (issuer.clone(), external_subject);
         self.apply_store(
             key,
@@ -337,6 +414,7 @@ impl IamAdminService {
             "Iam.LinkIdentity",
             context.principal().subject().clone(),
             context.account().clone(),
+            Some(decision_id),
             move |data: &mut IamData| {
                 let record = data
                     .identities
@@ -430,7 +508,7 @@ impl IamAdminService {
         }
         validate_subject_account(&subject, context.account())?;
         let resource = iam_resource(context.account(), "User", subject_path(&subject))?;
-        self.authorize(context, action, &resource).await?;
+        let decision_id = self.authorize(context, action, &resource).await?;
         self.apply_store(
             key,
             &fingerprint,
@@ -438,6 +516,7 @@ impl IamAdminService {
             audit_event,
             context.principal().subject().clone(),
             context.account().clone(),
+            Some(decision_id),
             move |data: &mut IamData| {
                 let record = data
                     .identities
@@ -477,7 +556,7 @@ impl IamAdminService {
             return Ok(stored);
         }
         let resource = iam_resource(context.account(), "Group", group.as_str())?;
-        self.authorize(context, "CreateGroup", &resource).await?;
+        let decision_id = self.authorize(context, "CreateGroup", &resource).await?;
         let account = context.account().clone();
         self.apply_store(
             key,
@@ -486,6 +565,7 @@ impl IamAdminService {
             "Iam.CreateGroup",
             context.principal().subject().clone(),
             account.clone(),
+            Some(decision_id),
             move |data: &mut IamData| {
                 if !data.groups.insert((account, group.clone())) {
                     return Err(AdminError::GroupAlreadyExists(group.as_str().to_string()));
@@ -559,7 +639,8 @@ impl IamAdminService {
         }
         validate_subject_account(&subject, context.account())?;
         let resource = iam_resource(context.account(), "Group", group.as_str())?;
-        self.authorize(context, "ManageMembership", &resource)
+        let decision_id = self
+            .authorize(context, "ManageMembership", &resource)
             .await?;
         let account = context.account().clone();
         self.apply_store(
@@ -569,6 +650,7 @@ impl IamAdminService {
             audit_event,
             context.principal().subject().clone(),
             account.clone(),
+            Some(decision_id),
             move |data: &mut IamData| {
                 if !data.groups.contains(&(account.clone(), group.clone())) {
                     return Err(AdminError::GroupNotFound(group.as_str().to_string()));
@@ -683,7 +765,7 @@ impl IamAdminService {
             return Ok(stored);
         }
         let resource = iam_resource(&account, "Policy", &policy_id)?;
-        self.authorize(context, action, &resource).await?;
+        let decision_id = self.authorize(context, action, &resource).await?;
         self.apply_store(
             key,
             &fingerprint,
@@ -691,6 +773,7 @@ impl IamAdminService {
             audit_event,
             context.principal().subject().clone(),
             account.clone(),
+            Some(decision_id),
             move |data: &mut IamData| {
                 match &target {
                     AssignmentTarget::Principal(subject) => {

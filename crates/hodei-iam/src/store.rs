@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
 
 use hodei_authz::{
-    AccountId, Attributes, AuthorityBoundary, ExternalIdentity, GroupId, LoginSessionId,
-    PrincipalId, RevocationState, RoleId, RoleSession, RoleSessionId,
+    AccountId, Attributes, AuthorityBoundary, DecisionId, ExternalIdentity, GroupId,
+    LoginSessionId, PrincipalId, RevocationState, RoleId, RoleSession, RoleSessionId,
 };
 
 use crate::model::{
@@ -137,7 +137,7 @@ pub struct DelegationRecord {
 
 /// The IAM aggregate state a mutation closure operates on. Only the
 /// store implementation may hand this out, and only under its lock.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct IamData {
     pub identities: BTreeMap<PrincipalId, IdentityRecord>,
     /// `(issuer, external subject) -> internal subject`. The only
@@ -176,6 +176,10 @@ pub struct ApplyRequest<'a> {
     pub audit_event: &'a str,
     pub actor: PrincipalId,
     pub account: AccountId,
+    /// The gate decision preceding this mutation, when one was taken.
+    /// Recorded on the audit event beside (never instead of) the
+    /// event's own id.
+    pub decision_id: Option<DecisionId>,
 }
 
 /// The boxed mutation closure executed under the store lock.
@@ -221,8 +225,22 @@ pub trait IamStore: Send + Sync {
         mutate: MutationClosure<'_>,
     ) -> Result<StoredMutation, AdminError>;
 
-    /// Append a refused-attempt audit event without changing state.
-    fn record_refused(&self, event: &str, actor: PrincipalId, account: AccountId);
+    /// Append a refused-attempt audit event without changing state,
+    /// linked to the gate decision that refused it when there is one.
+    fn record_refused(
+        &self,
+        event: &str,
+        actor: PrincipalId,
+        account: AccountId,
+        decision_id: Option<DecisionId>,
+    );
+
+    /// The audit event that followed `decision_id`, if this store
+    /// recorded one. Default: stores that do not link decisions to
+    /// their trail answer nothing rather than guessing.
+    fn audit_event_for_decision(&self, _decision_id: &DecisionId) -> Option<AuditEvent> {
+        None
+    }
 
     fn role_definition(&self, account: &AccountId, role: &RoleId) -> Option<RoleDefinitionRecord>;
 
@@ -284,11 +302,14 @@ impl InMemoryIamStore {
         actor: Option<PrincipalId>,
         account: Option<AccountId>,
         outcome: AuditOutcome,
+        decision_id: Option<DecisionId>,
     ) {
         let sequence = state.audit.len() as u64;
         let result_revision = state.revision;
         state.audit.push(AuditEvent {
             sequence,
+            event_id: format!("iam-event-{sequence}"),
+            decision_id,
             key,
             event: event.to_string(),
             actor,
@@ -386,6 +407,7 @@ impl IamStore for InMemoryIamStore {
             audit_event,
             actor,
             account,
+            decision_id,
         } = request;
         let mut state = self.lock();
         if let Some((fingerprint, stored)) = state.entries.get(key.as_str()) {
@@ -418,11 +440,18 @@ impl IamStore for InMemoryIamStore {
             Some(actor),
             Some(account),
             AuditOutcome::Applied,
+            decision_id,
         );
         Ok(stored)
     }
 
-    fn record_refused(&self, event: &str, actor: PrincipalId, account: AccountId) {
+    fn record_refused(
+        &self,
+        event: &str,
+        actor: PrincipalId,
+        account: AccountId,
+        decision_id: Option<DecisionId>,
+    ) {
         let mut state = self.lock();
         Self::push_audit(
             &mut state,
@@ -431,7 +460,16 @@ impl IamStore for InMemoryIamStore {
             Some(actor),
             Some(account),
             AuditOutcome::Refused,
+            decision_id,
         );
+    }
+
+    fn audit_event_for_decision(&self, decision_id: &DecisionId) -> Option<AuditEvent> {
+        self.lock()
+            .audit
+            .iter()
+            .find(|event| event.decision_id.as_ref() == Some(decision_id))
+            .cloned()
     }
 
     fn role_definition(&self, account: &AccountId, role: &RoleId) -> Option<RoleDefinitionRecord> {
@@ -491,5 +529,145 @@ impl IamStore for InMemoryIamStore {
             .filter(|record| record.subject == *subject)
             .cloned()
             .collect()
+    }
+}
+
+/// Revocations in force in the *current* authoritative state, captured
+/// by whoever performs a restore outside this process (a backup
+/// restore, a re-provisioned store). Restoring old data must revalidate
+/// against this set: a grant revoked since the snapshot was taken stays
+/// revoked, never silently resurrected (HSP-577, AC#7).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CurrentRevocations {
+    pub role_sessions: BTreeSet<RoleSessionId>,
+    pub delegations: BTreeSet<DelegationId>,
+    pub deactivated_origins: BTreeSet<String>,
+    pub suspended_subjects: BTreeSet<PrincipalId>,
+}
+
+/// What a guarded restore refused to resurrect. Every count is a fact
+/// the caller can alarm on; a restore that prevented nothing reports
+/// zeroes rather than staying silent about whether it checked.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RestorationReport {
+    pub role_sessions_kept_revoked: usize,
+    pub delegations_kept_revoked: usize,
+    pub origins_kept_deactivated: usize,
+    pub identities_kept_suspended: usize,
+}
+
+/// Force every currently-revoked grant in `data` back to revoked.
+/// Idempotent and counted: records already revoked in the snapshot are
+/// not counted as prevented resurrections.
+pub fn apply_current_revocations(
+    data: &mut IamData,
+    current: &CurrentRevocations,
+) -> RestorationReport {
+    let mut report = RestorationReport::default();
+    for session_id in &current.role_sessions {
+        if let Some(record) = data.role_sessions.get_mut(session_id)
+            && !record.is_revoked()
+        {
+            record.vocabulary = record.vocabulary.clone().revoke();
+            report.role_sessions_kept_revoked += 1;
+        }
+    }
+    for delegation_id in &current.delegations {
+        if let Some(record) = data.delegations.get_mut(delegation_id)
+            && !record.revoked
+        {
+            record.revoked = true;
+            report.delegations_kept_revoked += 1;
+        }
+    }
+    for origin in &current.deactivated_origins {
+        if data.deactivated_origins.insert(origin.clone()) {
+            report.origins_kept_deactivated += 1;
+        }
+    }
+    for subject in &current.suspended_subjects {
+        if let Some(record) = data.identities.get_mut(subject)
+            && record.status != IdentityStatus::Suspended
+        {
+            record.status = IdentityStatus::Suspended;
+            report.identities_kept_suspended += 1;
+        }
+    }
+    report
+}
+
+/// A point-in-time copy of the IAM aggregate plus its revision.
+/// Restoring one goes through
+/// [`InMemoryIamStore::restore_snapshot`], never by writing the fields
+/// directly: the guard and the audit discontinuity are part of the
+/// operation, not optional extras.
+#[derive(Debug, Clone)]
+pub struct IamSnapshot {
+    data: IamData,
+    revision: u64,
+}
+
+impl IamSnapshot {
+    #[must_use]
+    pub fn new(data: IamData, revision: u64) -> Self {
+        Self { data, revision }
+    }
+
+    #[must_use]
+    pub fn data(&self) -> &IamData {
+        &self.data
+    }
+
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+}
+
+impl InMemoryIamStore {
+    /// Snapshot the current aggregate and revision.
+    #[must_use]
+    pub fn snapshot(&self) -> IamSnapshot {
+        let state = self.lock();
+        IamSnapshot {
+            data: state.data.clone(),
+            revision: state.revision,
+        }
+    }
+
+    /// Restore a snapshot under the current revocations.
+    ///
+    /// Semantics, stated plainly:
+    /// - grants revoked, origins deactivated or identities suspended
+    ///   in `current` are forced back in `snapshot` (counted in the
+    ///   returned [`RestorationReport`]); nothing revoked comes back
+    ///   merely because the snapshot predates the revocation;
+    /// - the revision never moves backwards (`max` of both), so an
+    ///   expected-revision writer cannot replay pre-restore writes;
+    /// - idempotency entries are dropped: their stored results belong
+    ///   to the pre-restore history and replaying them after a restore
+    ///   would report outcomes that may no longer hold;
+    /// - the audit trail is *not* replaced: prior events stay, and a
+    ///   `Iam.RestoredSnapshot` event records the discontinuity.
+    pub fn restore_snapshot(
+        &self,
+        mut snapshot: IamSnapshot,
+        current: &CurrentRevocations,
+    ) -> RestorationReport {
+        let report = apply_current_revocations(&mut snapshot.data, current);
+        let mut state = self.lock();
+        state.data = snapshot.data;
+        state.revision = state.revision.max(snapshot.revision);
+        state.entries.clear();
+        Self::push_audit(
+            &mut state,
+            None,
+            "Iam.RestoredSnapshot",
+            None,
+            None,
+            AuditOutcome::Applied,
+            None,
+        );
+        report
     }
 }

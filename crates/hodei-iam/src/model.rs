@@ -5,7 +5,9 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use hodei_authz::{AccountId, Attributes, AuthorityBoundary, GroupId, PrincipalId, RoleId};
+use hodei_authz::{
+    AccountId, Attributes, AuthorityBoundary, DecisionId, GroupId, PrincipalId, RoleId,
+};
 use thiserror::Error;
 
 /// Idempotency key of a retriable administration mutation. The
@@ -105,9 +107,23 @@ pub enum AuditOutcome {
 /// lock as the change (in-process atomicity); refused attempts (gate
 /// did not permit) append theirs without a revision change, so the
 /// trail distinguishes "never allowed" from "allowed once".
+///
+/// `decision_id` and `event_id` are distinct facts (PROP-I-12): the
+/// decision is the gate's answer to one administration request; the
+/// event is this store's record that the mutation (or refusal) landed.
+/// A later confirmation references the decision; it never reuses the
+/// event id as if it were the decision, nor the reverse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditEvent {
     pub sequence: u64,
+    /// Stable in-process identity of this audit fact, minted by the
+    /// store from the sequence (`iam-event-{sequence}`). Idempotency
+    /// key for a delivery receiver; never equal to `decision_id`.
+    pub event_id: String,
+    /// The gate decision this fact follows, when composition bound one
+    /// (every gate-checked administration; the one-shot bootstrap has
+    /// no preceding decision and records `None`).
+    pub decision_id: Option<DecisionId>,
     pub key: Option<IdempotencyKey>,
     pub event: String,
     pub actor: Option<PrincipalId>,

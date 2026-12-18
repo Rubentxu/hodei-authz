@@ -249,7 +249,7 @@ impl IamAdminService {
         }
         role_group_id(&role)?;
         let resource = iam_resource(context.account(), "role", role.as_str())?;
-        self.authorize(context, "DefineRole", &resource).await?;
+        let decision_id = self.authorize(context, "DefineRole", &resource).await?;
         let account = context.account().clone();
         self.apply_store(
             key,
@@ -258,6 +258,7 @@ impl IamAdminService {
             "Iam.DefineRole",
             context.principal().subject().clone(),
             account.clone(),
+            Some(decision_id),
             move |data: &mut IamData| {
                 let key = (account.clone(), role.clone());
                 if data.roles.contains_key(&key) {
@@ -341,7 +342,7 @@ impl IamAdminService {
         }
         validate_subject_account(&target, context.account())?;
         let resource = iam_resource(context.account(), "role", role.as_str())?;
-        self.authorize(context, action, &resource).await?;
+        let decision_id = self.authorize(context, action, &resource).await?;
         let account = context.account().clone();
         self.apply_store(
             key,
@@ -350,6 +351,7 @@ impl IamAdminService {
             audit_event,
             context.principal().subject().clone(),
             account.clone(),
+            Some(decision_id),
             move |data: &mut IamData| {
                 let definition = data
                     .roles
@@ -394,7 +396,7 @@ impl IamAdminService {
             return Ok(stored);
         }
         let resource = iam_resource(context.account(), "role", role.as_str())?;
-        self.authorize(context, "DeactivateRole", &resource).await?;
+        let decision_id = self.authorize(context, "DeactivateRole", &resource).await?;
         let account = context.account().clone();
         self.apply_store(
             key,
@@ -403,6 +405,7 @@ impl IamAdminService {
             "Iam.DeactivateRole",
             context.principal().subject().clone(),
             account.clone(),
+            Some(decision_id),
             move |data: &mut IamData| {
                 let definition = data
                     .roles
@@ -445,7 +448,8 @@ impl IamAdminService {
             "origin",
             &encode_origin_for_resource(&origin),
         )?;
-        self.authorize(context, "DeactivateOrigin", &resource)
+        let decision_id = self
+            .authorize(context, "DeactivateOrigin", &resource)
             .await?;
         let account = context.account().clone();
         self.apply_store(
@@ -455,6 +459,7 @@ impl IamAdminService {
             "Iam.DeactivateOrigin",
             context.principal().subject().clone(),
             account.clone(),
+            Some(decision_id),
             move |data: &mut IamData| {
                 if !data.deactivated_origins.insert(origin.clone()) {
                     return Err(AdminError::InvalidState(format!(
@@ -556,7 +561,7 @@ impl IamAdminService {
             .checked_add(duration_secs)
             .ok_or_else(|| AdminError::InvalidInput("expiry overflow".to_string()))?;
         let resource = iam_resource(&account, "role", role.as_str())?;
-        self.authorize(context, "AssumeRole", &resource).await?;
+        let decision_id = self.authorize(context, "AssumeRole", &resource).await?;
         let external_identity = context.principal().external_identity().cloned();
         let stored = self.apply_store(
             key,
@@ -565,6 +570,7 @@ impl IamAdminService {
             "Iam.AssumeRole",
             actor.clone(),
             account.clone(),
+            Some(decision_id),
             move |data: &mut IamData| {
                 let definition = data
                     .roles
@@ -659,7 +665,8 @@ impl IamAdminService {
             return Err(AdminError::WrongAccount);
         }
         let resource = iam_resource(context.account(), "rolesession", session_id.as_str())?;
-        self.authorize(context, "RevokeRoleSession", &resource)
+        let decision_id = self
+            .authorize(context, "RevokeRoleSession", &resource)
             .await?;
         let session_id = session_id.clone();
         self.apply_store(
@@ -669,6 +676,7 @@ impl IamAdminService {
             "Iam.RevokeRoleSession",
             context.principal().subject().clone(),
             context.account().clone(),
+            Some(decision_id),
             move |data: &mut IamData| {
                 let record = data.role_sessions.get_mut(&session_id).ok_or_else(|| {
                     AdminError::RoleSessionNotFound(session_id.as_str().to_string())

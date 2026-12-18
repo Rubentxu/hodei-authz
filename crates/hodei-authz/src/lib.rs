@@ -24,6 +24,7 @@ pub mod cedar;
 pub mod config;
 pub mod decision;
 pub mod effective;
+pub mod explain;
 #[cfg(feature = "local")]
 pub mod hrn_mapper;
 pub mod model;
@@ -43,7 +44,9 @@ pub use api::{
 };
 pub use boundary::{AuthorityBoundary, BoundaryError, BoundedAuthorizer};
 #[cfg(feature = "local")]
-pub use cedar::{CedarAuthorizer, CedarEntityMapper, CedarMappingError, CedarSetupError};
+pub use cedar::{
+    CedarAuthorizer, CedarEntityMapper, CedarMappingError, CedarSetupError, EngineDiagnostic,
+};
 pub use config::{
     CONFIG_PRECEDENCE, CONFIG_SCHEMA_VERSION, CapabilityError, ConfigError, ConfigSource,
     DataAuthorityPlacement, DeploymentManager, ExecutionProfile, RequiredCapability,
@@ -55,7 +58,12 @@ pub use decision::{
 };
 pub use effective::{
     EffectiveRevision, EffectiveRevisionError, GuaranteeContext, GuaranteedAuthorizer, Permit,
-    PermitError, mandatory_failures,
+    PermitError, mandatory_failures, mandatory_failures_labeled,
+};
+pub use explain::{
+    AppliedVersions, DecisionExplanation, DecisionId, EngineExplanation, Explainer,
+    GuaranteeReport, GuaranteeStatus, PREVIEW_SCOPE_LABEL, PreviewReport, PreviewScenario,
+    ScenarioDiff, preview_scenarios, sanitize_diagnostic,
 };
 #[cfg(feature = "local")]
 pub use hrn_mapper::HrnCedarMapper;

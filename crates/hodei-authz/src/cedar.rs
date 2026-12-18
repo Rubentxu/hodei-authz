@@ -16,6 +16,8 @@ use cedar_policy::{
 use thiserror::Error;
 
 use crate::decision::{AuthorizationOutcome, DenyReason, IndeterminateReason};
+use crate::effective::{EffectiveRevision, GuaranteeContext};
+use crate::explain::{DecisionExplanation, DecisionId, EngineExplanation};
 use crate::model::{
     AttributeValue, Attributes, AuthorizationRequest, ResourceRef, VerifiedPrincipal,
 };
@@ -74,6 +76,19 @@ pub enum CedarSetupError {
     Validation(String),
     #[error("invalid entity set: {0}")]
     Entities(String),
+}
+
+/// Raw engine detail for one evaluation: deciding policy identifiers
+/// and engine error messages, before sanitization. Explanation surfaces
+/// sanitize before anything leaves this crate; `decide` consumers keep
+/// using the typed outcome only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EngineDiagnostic {
+    /// Identifiers of policies that decided an Allow/Deny, when Cedar
+    /// reports any.
+    pub deciding_policies: Vec<String>,
+    /// Engine error messages (unsanitized here; sanitize at the edge).
+    pub errors: Vec<String>,
 }
 
 /// A pure Cedar evaluator over immutable policies and base entities.
@@ -155,7 +170,10 @@ impl CedarAuthorizer {
         self.policy_set.num_of_policies()
     }
 
-    fn decide_inner(&self, request: &AuthorizationRequest) -> Result<AuthorizationOutcome, String> {
+    fn decide_detailed(
+        &self,
+        request: &AuthorizationRequest,
+    ) -> Result<(AuthorizationOutcome, EngineDiagnostic), String> {
         let principal_uid = self
             .mapper
             .principal_uid(request.principal())
@@ -216,20 +234,38 @@ impl CedarAuthorizer {
             .errors()
             .map(ToString::to_string)
             .collect::<Vec<_>>();
+        let deciding_policies = response
+            .diagnostics()
+            .reason()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>();
         if !errors.is_empty() {
-            return Err(errors.join("; "));
+            return Ok((
+                AuthorizationOutcome::indeterminate(IndeterminateReason::EvaluationError),
+                EngineDiagnostic {
+                    deciding_policies,
+                    errors,
+                },
+            ));
         }
 
-        match response.decision() {
-            Decision::Allow => Ok(AuthorizationOutcome::Permit),
+        let outcome = match response.decision() {
+            Decision::Allow => AuthorizationOutcome::Permit,
             Decision::Deny => {
-                if response.diagnostics().reason().next().is_some() {
-                    Ok(AuthorizationOutcome::deny(DenyReason::ExplicitForbid))
+                if deciding_policies.is_empty() {
+                    AuthorizationOutcome::deny(DenyReason::NoMatchingPolicy)
                 } else {
-                    Ok(AuthorizationOutcome::deny(DenyReason::NoMatchingPolicy))
+                    AuthorizationOutcome::deny(DenyReason::ExplicitForbid)
                 }
             }
-        }
+        };
+        Ok((
+            outcome,
+            EngineDiagnostic {
+                deciding_policies,
+                errors,
+            },
+        ))
     }
 
     /// Decide and return the technical diagnostic when evaluation could not
@@ -238,13 +274,63 @@ impl CedarAuthorizer {
         &self,
         request: &AuthorizationRequest,
     ) -> (AuthorizationOutcome, Option<String>) {
-        match self.decide_inner(request) {
-            Ok(outcome) => (outcome, None),
+        match self.decide_detailed(request) {
+            Ok((outcome, diagnostic)) if diagnostic.errors.is_empty() => (outcome, None),
+            Ok((_, diagnostic)) => (
+                AuthorizationOutcome::indeterminate(IndeterminateReason::EvaluationError),
+                Some(diagnostic.errors.join("; ")),
+            ),
             Err(diagnostic) => (
                 AuthorizationOutcome::indeterminate(IndeterminateReason::EvaluationError),
                 Some(diagnostic),
             ),
         }
+    }
+
+    /// Decide and return the raw engine detail alongside the outcome.
+    /// This is the same evaluation `decide` runs — one engine, one fact
+    /// set — with Cedar's deciding policies and errors attached for
+    /// explanation. Errors are unsanitized here; explanation surfaces
+    /// sanitize before exposing them.
+    pub fn explain_decide(
+        &self,
+        request: &AuthorizationRequest,
+    ) -> (AuthorizationOutcome, EngineDiagnostic) {
+        match self.decide_detailed(request) {
+            Ok(pair) => pair,
+            Err(diagnostic) => (
+                AuthorizationOutcome::indeterminate(IndeterminateReason::EvaluationError),
+                EngineDiagnostic {
+                    deciding_policies: Vec::new(),
+                    errors: vec![diagnostic],
+                },
+            ),
+        }
+    }
+
+    /// Explain one decision with this same authorizer: the engine
+    /// outcome and detail come from [`explain_decide`](Self::explain_decide)
+    /// (the gate evaluation), then the shared mandatory-guarantee table
+    /// is applied exactly as the gate applies it. The explained outcome
+    /// therefore equals the gate outcome for the same inputs (CTR-09).
+    #[must_use]
+    pub fn explain(
+        &self,
+        decision_id: DecisionId,
+        request: &AuthorizationRequest,
+        guarantees: &GuaranteeContext,
+        applied_revision: Option<EffectiveRevision>,
+    ) -> DecisionExplanation {
+        let (outcome, diagnostic) = self.explain_decide(request);
+        let engine = EngineExplanation::from_diagnostic(&diagnostic);
+        crate::explain::build_explanation(
+            decision_id,
+            outcome,
+            engine,
+            request,
+            guarantees,
+            applied_revision,
+        )
     }
 }
 
