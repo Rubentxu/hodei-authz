@@ -115,6 +115,7 @@ fn local_profiles_fail_at_startup_without_the_local_capability() {
 #[cfg(feature = "local")]
 struct FixedAuthenticator;
 
+#[cfg(feature = "local")]
 #[async_trait]
 impl PrincipalAuthenticator for FixedAuthenticator {
     async fn authenticate(
