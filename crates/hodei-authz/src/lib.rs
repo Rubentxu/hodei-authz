@@ -18,6 +18,7 @@
 
 #[cfg(feature = "local")]
 pub mod api;
+pub mod boundary;
 #[cfg(feature = "local")]
 pub mod cedar;
 pub mod config;
@@ -40,6 +41,7 @@ pub use inventory;
 pub use api::{
     ActionSchemaFragment, EntitySchemaFragment, RuntimeHodeiActionMapper, RuntimeHodeiEntityMapper,
 };
+pub use boundary::{AuthorityBoundary, BoundaryError, BoundedAuthorizer};
 #[cfg(feature = "local")]
 pub use cedar::{CedarAuthorizer, CedarEntityMapper, CedarMappingError, CedarSetupError};
 pub use config::{
